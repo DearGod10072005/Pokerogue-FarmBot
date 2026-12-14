@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.20.5
+// @version      0.20.6
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -1785,7 +1785,9 @@
     if (!Array.isArray(opts) || !opts.length || typeof h.setCursor !== "function") return false;
     const me = SCENE.currentBattle?.mysteryEncounter;
     const type = me?.encounterType;
-    const ok = i => i < opts.length && (h.optionsMeetsReqs ? !!h.optionsMeetsReqs[i] : true);
+    const wvNow = SCENE.currentBattle?.waveIndex || 0;
+    const failed = i => ctx.meFailWave === wvNow && ctx.meFail?.has(i);
+    const ok = i => i < opts.length && (h.optionsMeetsReqs ? !!h.optionsMeetsReqs[i] : true) && !failed(i);
     let prefs = ME_PREFS[type] || [];
     // Berries Abound: a corrida só dá certo se o nosso mais rápido for >= 1,1x a velocidade do chefe;
     // se perder, o chefe ganha +1 em tudo e luta (log 9: Mismagius assim derrubou 4). Perdendo, sai.
@@ -1799,7 +1801,12 @@
     }
     let pick = prefs.find(ok);
     if (pick === undefined) { for (let i = opts.length - 1; i >= 0; i--) if (ok(i)) { pick = i; break; } }
-    if (pick === undefined) pick = 0;
+    if (pick === undefined) { pick = opts.length - 1; while (pick > 0 && failed(pick)) pick--; }
+    if (failed(pick) || ctx.mePickLog !== wvNow + ":" + pick) {
+      if (ctx.mePickLog && ctx.mePickLog.startsWith(wvNow + ":")) log(`Evento misterioso: a opção anterior não funcionou; agora opção ${pick + 1}.`);
+      ctx.mePickLog = wvNow + ":" + pick;
+    }
+    ctx.mePick = pick;
     if (ctx.meLogged !== type + ":" + (SCENE.currentBattle?.waveIndex || 0)) {
       ctx.meLogged = type + ":" + (SCENE.currentBattle?.waveIndex || 0);
       log(`Evento misterioso (tipo ${type}): escolhendo a opção ${pick + 1} de ${opts.length}.`);
@@ -2253,6 +2260,15 @@
     const cands = [...new Set(partyCandidates())].filter(i => !ctx.partyTried.has(i));
     if (!cands.length) {
       log("Nenhum Pokémon serve aqui; voltando.");
+      // log 14/12 (onda 105, Bug-Type Superfan): a opção do evento abria a escolha de Pokémon, ninguém servia,
+      // o bot voltava e escolhia a mesma opção de novo por 2h20. Agora a opção que falhou fica bloqueada na onda.
+      try {
+        const wv = SCENE.currentBattle?.waveIndex || 0;
+        if (SCENE.currentBattle?.mysteryEncounter && ctx.mePick != null) {
+          if (ctx.meFailWave !== wv) { ctx.meFailWave = wv; ctx.meFail = new Set(); }
+          ctx.meFail.add(ctx.mePick);
+        }
+      } catch {}
       await press("CANCEL");
       return true;
     }

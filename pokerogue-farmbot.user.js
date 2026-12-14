@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.20.6
+// @version      0.21.0
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -281,6 +281,33 @@
       }
       return Object.values(byType).reduce((a, b) => a + b, 0) + extra * 0.25 + setup + utilityValue(pokemon, moves);
     }
+  }
+
+  // v0.21: quanto um golpe novo (TM) melhora o conjunto de golpes de p (0 = nada; 0.3 = +30%)
+  function moveGain(p, moveId) {
+    try {
+      if (!p || p.isFainted() || (p.isTmCompatible && !p.isTmCompatible(moveId, true))) return 0;
+      const ms = p.getMoveset().filter(Boolean);
+      if (!ms.length || ms.some(m => m.moveId === moveId)) return 0;
+      const nm = new ms[0].constructor(moveId).getMove();
+      if (!nm) return 0;
+      const cur = ms.map(pm => pm.getMove()).filter(Boolean);
+      const base = movesetValue(p, cur);
+      let best = base;
+      if (cur.length < 4) best = movesetValue(p, cur.concat([nm]));
+      else for (let i = 0; i < cur.length; i++) best = Math.max(best, movesetValue(p, cur.map((m, j) => (j === i ? nm : m))));
+      return base > 0 ? (best - base) / base : (best > 0 ? 1 : 0);
+    } catch { return 0; }
+  }
+  function tmPlan(moveId) {
+    try {
+      const party = SCENE.getPlayerParty();
+      // só vale para quem luta de verdade: os 4 mais fortes
+      const strong = party.filter(p => !p.isFainted()).sort((a, b) => (b.level * 1000 + statSum(b)) - (a.level * 1000 + statSum(a))).slice(0, 4);
+      let best = null;
+      for (const p of strong) { const g = moveGain(p, moveId); if (g > 0 && (!best || g > best.g)) best = { p, g }; }
+      return best;
+    } catch { return null; }
   }
 
   function bestMoveSlot(bad) {
@@ -1303,14 +1330,17 @@
       if (!SCENE.currentBattle?.trainer) return 0;
       const bench = SCENE.getEnemyParty().filter(x => x && !x.isFainted() && !(x.isOnField && x.isOnField()));
       if (!bench.length) return 0;
-      const ace = bench.slice().sort((a, b) => (b.level || 0) - (a.level || 0))[0];
+      // v0.21: o ás é o chefe/lendário (chefes da 115/165 trazem Dialga, Mewtwo, Rayquaza...), senão o de nível e status maiores
+      const aceScore = x => { const sp = x.species || {}; let v = (x.level || 0) * 10 + statSum(x) / 10; try { if (x.isBoss?.()) v += 5000; } catch {} if (sp.legendary || sp.subLegendary || sp.mythical) v += 3000; return v; };
+      const ace = bench.slice().sort((a, b) => aceScore(b) - aceScore(a))[0];
+      const keyFight = KEY_WAVES.has(SCENE.currentBattle?.waveIndex || 0);
       let v = 0;
       for (const eb of bench) {
         const mine = matchup(p, eb);
         if (mine <= 0) continue;
         let second = -99;
         for (const q of party) if (q !== p && !q.isFainted()) second = Math.max(second, matchup(q, eb));
-        if (mine - second >= 3) v += eb === ace ? 2 : 1;
+        if (mine - second >= 3) v += (eb === ace ? 2 : 1) * (keyFight ? 2 : 1);
       }
       return v;
     } catch { return 0; }
@@ -1882,11 +1912,21 @@
         else if (wave >= 40 && [1, 2, 3].some(k => KEY_WAVES.has(wave + k)) && /TEMP_STAT_STAGE_BOOSTER|DIRE_HIT/.test(id)) sc += 25;
         // itens primeiro: bola só quando acabou (0-1 no estoque); com estoque, quase sempre perde pros itens
         if (/_BALL$/.test(id) && id !== "MASTER_BALL") sc += (CONFIG.capturarNovos && balls <= 1) ? 5 : -20;
-        if (AVOID_IDS.test(id)) sc -= 40;
+        // v0.21 (log 14/12: Fezandipiti chegou no nível 162 atacando com Beat Up): TM que melhora o golpe de um titular vale
+        let tmOk = false;
+        if (/^TM_/.test(id) && typeof t?.moveId === "number") {
+          const tp = tmPlan(t.moveId);
+          if (tp && tp.g >= 0.12) { tmOk = true; sc += 20 + Math.min(35, Math.round(tp.g * 100)); }
+        }
+        if (AVOID_IDS.test(id) && !tmOk) sc -= 40;
         // foco em vencer: voucher não ajuda a run
         if (CONFIG.focoEmVencer && /^VOUCHER|CANDY_JAR|SHINY_CHARM|CATCHING_CHARM/.test(id)) sc -= /^VOUCHER/.test(id) ? 45 : 15;
         // começo da run: XP vale ouro (log 9: Exp Share só na onda 42 → time 3 níveis abaixo no líder da 50)
-        if (wave < 60 && /^(EXP_SHARE|EXP_CHARM|SUPER_EXP_CHARM|LUCKY_EGG|GOLDEN_EGG|RARE_CANDY|RARER_CANDY)$/.test(id)) sc += 15;
+        if (wave < 60 && /^(EXP_SHARE|EXP_CHARM|SUPER_EXP_CHARM|LUCKY_EGG|GOLDEN_EGG|RARE_CANDY|RARER_CANDY)$/.test(id)) sc += wave < 50 ? 25 : 15;
+        // v0.21: antes das lutas fixas do começo (líder da 50, rival da 55) o time costuma chegar 3-4 níveis atrás
+        if (wave >= 40 && wave < 56 && /^(RARE_CANDY|RARER_CANDY)$/.test(id)) {
+          try { const lv = party.filter(p => !p.isFainted()).map(p => p.level); if (lv.length && Math.min(...lv) < wave * 0.7) sc += 15; } catch {}
+        }
         return { i, sc, id, type: t };
       });
       scored.sort((a, b) => b.sc - a.sc);
@@ -1949,7 +1989,8 @@
     const reserve = Math.max(reviveCost, 1) * (wave >= 150 || missFrac > 0.3 ? 1 : 2); // guarda dinheiro pra emergência
     const afford = (x, keep = 0) => x.cost > 0 && money - x.cost >= keep;
     const find = (ids, keep = 0) => { for (const id of ids) { const x = items.find(i => i.id === id && afford(i, keep)); if (x) return x; } return null; };
-    const nextKey = isKeyWave(wave + 1);
+    // v0.21: luta fixa a 1-2 ondas: chega curado e com todo mundo de pé
+    const nextKey = isKeyWave(wave + 1) || (wave >= 100 && KEY_WAVES.has(wave + 2));
     const fainted = party.some(p => p.isFainted());
     // muito dinheiro sobrando (log 13/12: chegou na onda 195 com ₽75 mil parado): cura mais cedo e faz mais reroll
     const rich = money > Math.max(reviveCost, 500) * 10;
@@ -2217,6 +2258,10 @@
     const byPower = arr => arr.slice().sort((a, b) => power(b) - power(a));
     let order;
     if (mode === 14 || mode === 15) order = byPower(ok);                    // evolução / Mega / G-Max: só quem o jogo aceita
+    else if (mode === 6) {                                                  // TM: quem mais melhora o conjunto de golpes
+      const g = i => moveGain(party[i], h.tmMoveId);
+      order = alive.slice().sort((a, b) => (g(b) - g(a)) || (power(b) - power(a)));
+    }
     else if (mode === 5 && /^PP_(UP|MAX)$/.test(id)) {                       // PP Up/Max: golpe forte de pouco PP
       const pt = ppUpTarget(party.filter((p, i) => alive.includes(i)));
       if (!pt) { log("PP Up não ajuda ninguém; voltando."); return []; }

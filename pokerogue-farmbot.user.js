@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.22.1
+// @version      0.22.2
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -362,7 +362,7 @@
     if (to === "COMMAND") ctx.inRun = true;
     if (to === "TITLE") {
       if (ctx.inRun) {
-        S.runs++; persist();
+        S.runs++; S.retry = null; S.lastFaint = null; persist();
         log(`Run terminou na onda ${ctx.lastWave}. Runs: ${S.runs}. Último time: ${ctx.lastTeam || "?"} | Último inimigo: ${ctx.lastEnemy || "?"}`);
         try { deathSummary(); } catch (e) { console.warn(e); }
       }
@@ -1343,7 +1343,39 @@
     return null;
   }
 
+  // v0.22.2 (Leo, 14/12): o PokéRogue usa sorteio fixo por onda: repetindo as mesmas ações, sai tudo igual (dano,
+  // crítico, jogada do inimigo). Então na nova tentativa o bot muda uma decisão: no turno em que caiu o primeiro
+  // Pokémon (e a cada tentativa um turno antes), usa a 2ª melhor opção em vez da mesma.
   function battlePlan() {
+    const plan = battlePlanCore();
+    try {
+      const b = SCENE.currentBattle, wv = b?.waveIndex || 0, turn = b?.turn || 0;
+      const R = S.retry;
+      // anota o turno em que o primeiro Pokémon nosso caiu nesta tentativa
+      const fainted = SCENE.getPlayerParty().filter(p => p.isFainted()).length;
+      if (ctx.faintTrackWave !== wv + ":" + (R && R.w === wv ? R.n : 0)) { ctx.faintTrackWave = wv + ":" + (R && R.w === wv ? R.n : 0); ctx.faintBase = fainted; ctx.firstFaintTurn = 0; ctx.deviated = false; }
+      if (!ctx.firstFaintTurn && fainted > ctx.faintBase) { ctx.firstFaintTurn = Math.max(1, turn - 1); if (R && R.w === wv) { R.cur = ctx.firstFaintTurn; persist(); } else { S.lastFaint = { w: wv, t: ctx.firstFaintTurn }; persist(); } }
+      if (!plan || !R || R.w !== wv || !R.n || ctx.deviated) return plan;
+      const base = R.prevFaint || 1;
+      const at = Math.max(1, base - (R.n - 1));
+      if (turn !== at) return plan;
+      // alternativa: outro golpe de dano (o melhor depois do escolhido); na 3ª tentativa vale trocar de Pokémon
+      const me = SCENE.getPlayerField()[0], e = SCENE.getEnemyField().filter(x => x && !x.isFainted())[0];
+      if (!me || !e) return plan;
+      const usable = me.getMoveset().map((pm, i) => ({ pm, i, mv: pm?.getMove() })).filter(x => { try { return x.pm && x.pm.isUsable(me, false, true)[0]; } catch { return !!x.pm; } });
+      const alts = usable.filter(x => !(plan.type === "move" && x.i === plan.slot) && x.mv && x.mv.category !== 2)
+        .map(x => ({ x, v: moveValue(me, e, x.mv).sc })).filter(o => o.v > 0).sort((a, b) => b.v - a.v);
+      ctx.deviated = true;
+      if (R.n >= 3 || plan.type !== "move" || !alts.length) {
+        let best = -1, bm = -99;
+        SCENE.getPlayerParty().forEach((p, i) => { if (i === 0 || p.isFainted()) return; const m = matchup(p, e, true); if (m > bm) { bm = m; best = i; } });
+        if (best > 0 && plan.type !== "switch") { log(`Nova tentativa ${R.n}: no turno ${turn} troco por ${SCENE.getPlayerParty()[best].name} em vez de repetir.`); return { type: "switch", target: best }; }
+      }
+      if (alts.length) { log(`Nova tentativa ${R.n}: no turno ${turn} uso ${alts[0].x.mv.name} em vez de repetir a jogada que perdeu.`); return { type: "move", slot: alts[0].x.i }; }
+    } catch (err) { console.warn(err); }
+    return plan;
+  }
+  function battlePlanCore() {
     if (!sceneOK() || SCENE.currentBattle?.double) return null;
     const me = SCENE.getPlayerField()[0];
     const e = SCENE.getEnemyField().filter(x => x && !x.isFainted())[0];
@@ -2691,7 +2723,10 @@
             const wv = SCENE.currentBattle?.waveIndex || ctx.lastWave || 0;
             if (!S.retry || S.retry.w !== wv) S.retry = { w: wv, n: 0 };
             if (S.retry.n < CONFIG.tentativasPorOnda) {
-              S.retry.n++; persist();
+              S.retry.n++;
+              // turno em que o primeiro caiu nesta tentativa (ou na luta original) vira a referência da próxima
+              S.retry.prevFaint = S.retry.cur || (S.lastFaint && S.lastFaint.w === wv ? S.lastFaint.t : 1); S.retry.cur = 0;
+              persist();
               log(`Time caiu na onda ${wv}; tentando a luta de novo (${S.retry.n}/${CONFIG.tentativasPorOnda}).`);
               await press("ACTION");                // Sim
             } else {

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.22.0
+// @version      0.22.1
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -56,6 +56,8 @@
     slotDeSave: 4,
     // Antes de montar o time, gasta doces: passiva > redução de custo (até o máximo) > ovos
     gastarDoces: true,
+    // Com "Habilitar Novas Tentativas" ligado no jogo: quantas vezes repetir a mesma onda quando o time cai (0 = nunca)
+    tentativasPorOnda: 3,
 
     // Aprender golpes novos? true = troca o golpe mais fraco do líder pelo novo.
     aprenderGolpes: true,
@@ -2684,6 +2686,20 @@
         if (sceneOK()) {
           let ph = null;
           try { ph = SCENE.phaseManager.getCurrentPhase(); } catch {}
+          // v0.22.1: "Tentar a batalha de novo?" (opção Habilitar Novas Tentativas). Até CONFIG.tentativasPorOnda na mesma onda.
+          if (ph && ph.phaseName === "GameOverPhase") {
+            const wv = SCENE.currentBattle?.waveIndex || ctx.lastWave || 0;
+            if (!S.retry || S.retry.w !== wv) S.retry = { w: wv, n: 0 };
+            if (S.retry.n < CONFIG.tentativasPorOnda) {
+              S.retry.n++; persist();
+              log(`Time caiu na onda ${wv}; tentando a luta de novo (${S.retry.n}/${CONFIG.tentativasPorOnda}).`);
+              await press("ACTION");                // Sim
+            } else {
+              log(`Onda ${wv}: já tentei ${CONFIG.tentativasPorOnda} vezes; encerrando a run.`);
+              await press("DOWN"); await press("ACTION"); // Não
+            }
+            return;
+          }
           if (ph && ph.phaseName === "CheckSwitchPhase") {
             let t = -1, train = false;
             try { t = preSwitchTarget(ph.fieldIndex || 0); } catch (e) { console.warn(e); }
@@ -3079,7 +3095,7 @@
       if (!checkSettings.retried) { checkSettings.retried = true; setTimeout(checkSettings, 30000); return; }
       warns.push("Estilo de Batalha deve ser 'Fixo' (o modo 'Alternar' só funciona com 'Acesso ao jogo: completo')");
     }
-    if (g.enableRetries) warns.push("'Habilitar Novas Tentativas' deve estar Desligado");
+    if (!g.enableRetries && CONFIG.tentativasPorOnda > 0) warns.push("Ligue 'Habilitar Novas Tentativas' (o bot tenta a luta de novo quando o time cai)");
     if (g.gameSpeed !== undefined && g.gameSpeed < 5) warns.push("Velocidade do Jogo: use 'Turbo' (mais rápido)");
     if (d.shopCursorTarget !== undefined && d.shopCursorTarget !== 1) warns.push("Cursor da loja deve ficar em 'Recompensas'");
     if (warns.length) log("AVISO de configuração: " + warns.join(" | "));

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.21.0
+// @version      0.21.1
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -1923,6 +1923,10 @@
         if (CONFIG.focoEmVencer && /^VOUCHER|CANDY_JAR|SHINY_CHARM|CATCHING_CHARM/.test(id)) sc -= /^VOUCHER/.test(id) ? 45 : 15;
         // começo da run: XP vale ouro (log 9: Exp Share só na onda 42 → time 3 níveis abaixo no líder da 50)
         if (wave < 60 && /^(EXP_SHARE|EXP_CHARM|SUPER_EXP_CHARM|LUCKY_EGG|GOLDEN_EGG|RARE_CANDY|RARER_CANDY)$/.test(id)) sc += wave < 50 ? 25 : 15;
+        // Rare Candy ignora o limite de nível: com o time travado no limite, é o único jeito de subir antes da luta
+        if (/^(RARE_CANDY|RARER_CANDY)$/.test(id)) {
+          try { const cap = SCENE.getMaxExpLevel(); if (party.some(p => !p.isFainted() && p.level >= cap)) sc += 10; } catch {}
+        }
         // v0.21: antes das lutas fixas do começo (líder da 50, rival da 55) o time costuma chegar 3-4 níveis atrás
         if (wave >= 40 && wave < 56 && /^(RARE_CANDY|RARER_CANDY)$/.test(id)) {
           try { const lv = party.filter(p => !p.isFainted()).map(p => p.level); if (lv.length && Math.min(...lv) < wave * 0.7) sc += 15; } catch {}
@@ -2277,7 +2281,14 @@
         ms.forEach((m, k) => { if (!m) return; const r = (m.getMovePp() - m.ppUsed) / Math.max(1, m.getMovePp()); if (r < lr) { lr = r; lo = k; } });
         if (/ETHER/.test(id)) ctx.moveOpt = lo;
       } catch {}
-    } else if (/RARE_CANDY|RARER_CANDY|LUCKY_EGG|GOLDEN_EGG/.test(id)) order = alive.slice().sort((a, b) => lvl(a) - lvl(b)); // nível pro mais atrasado
+    } else if (/RARE_CANDY|RARER_CANDY/.test(id)) {
+      // Rare Candy passa do limite de nível da onda (o EXP para no limite, o doce não): vai pro mais forte que já
+      // está travado no limite; se ninguém está no limite, pro mais atrasado (ele ainda ganha EXP normal depois).
+      let cap = 9999; try { cap = SCENE.getMaxExpLevel(); } catch {}
+      const capped = alive.filter(i => lvl(i) >= cap);
+      order = capped.length ? byPower(capped).concat(alive.filter(i => lvl(i) < cap).sort((a, b) => lvl(a) - lvl(b)))
+                            : alive.slice().sort((a, b) => lvl(a) - lvl(b));
+    } else if (/LUCKY_EGG|GOLDEN_EGG/.test(id)) order = alive.slice().sort((a, b) => lvl(a) - lvl(b)); // EXP pro mais atrasado
     else if (/^MINT/.test(id) && typeof rt.nature === "number") {
       const gainOf = i => natureScore(party[i], rt.nature) - natureScore(party[i], natureOf(party[i]));
       order = alive.filter(i => gainOf(i) >= 0.5).sort((a, b) => gainOf(b) * power(b) - gainOf(a) * power(a));

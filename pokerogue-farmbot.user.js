@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.22.2
+// @version      0.22.3
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -1351,14 +1351,7 @@
     try {
       const b = SCENE.currentBattle, wv = b?.waveIndex || 0, turn = b?.turn || 0;
       const R = S.retry;
-      // anota o turno em que o primeiro Pokémon nosso caiu nesta tentativa
-      const fainted = SCENE.getPlayerParty().filter(p => p.isFainted()).length;
-      if (ctx.faintTrackWave !== wv + ":" + (R && R.w === wv ? R.n : 0)) { ctx.faintTrackWave = wv + ":" + (R && R.w === wv ? R.n : 0); ctx.faintBase = fainted; ctx.firstFaintTurn = 0; ctx.deviated = false; }
-      if (!ctx.firstFaintTurn && fainted > ctx.faintBase) { ctx.firstFaintTurn = Math.max(1, turn - 1); if (R && R.w === wv) { R.cur = ctx.firstFaintTurn; persist(); } else { S.lastFaint = { w: wv, t: ctx.firstFaintTurn }; persist(); } }
-      if (!plan || !R || R.w !== wv || !R.n || ctx.deviated) return plan;
-      const base = R.prevFaint || 1;
-      const at = Math.max(1, base - (R.n - 1));
-      if (turn !== at) return plan;
+      if (!retryDeviateNow() || !plan) return plan;
       // alternativa: outro golpe de dano (o melhor depois do escolhido); na 3ª tentativa vale trocar de Pokémon
       const me = SCENE.getPlayerField()[0], e = SCENE.getEnemyField().filter(x => x && !x.isFainted())[0];
       if (!me || !e) return plan;
@@ -1918,7 +1911,39 @@
   // ---------------- batalha dupla ----------------
   const SPREAD_ENEMY = [6, 8], SPREAD_ALL = [2, 4];
   // Escolhe golpe + alvo para o Pokémon da posição fi, focando o inimigo que dá pra derrubar e evitando acertar o parceiro.
+  // anota o turno em que o primeiro Pokémon nosso caiu nesta tentativa; diz se este é o turno de mudar a jogada
+  function retryDeviateNow() {
+    const b = SCENE.currentBattle, wv = b?.waveIndex || 0, turn = b?.turn || 0;
+    const R = S.retry;
+    const fainted = SCENE.getPlayerParty().filter(p => p.isFainted()).length;
+    const key = wv + ":" + (R && R.w === wv ? R.n : 0);
+    if (ctx.faintTrackWave !== key) { ctx.faintTrackWave = key; ctx.faintBase = fainted; ctx.firstFaintTurn = 0; ctx.deviated = false; }
+    if (!ctx.firstFaintTurn && fainted > ctx.faintBase) { ctx.firstFaintTurn = Math.max(1, turn - 1); if (R && R.w === wv) R.cur = ctx.firstFaintTurn; else S.lastFaint = { w: wv, t: ctx.firstFaintTurn }; persist(); }
+    if (!R || R.w !== wv || !R.n || ctx.deviated) return false;
+    return turn === Math.max(1, (R.prevFaint || 1) - (R.n - 1));
+  }
+  // Dupla: na nova tentativa, o primeiro Pokémon muda o alvo (ou o golpe) no turno escolhido
   function doublesPlan(fi) {
+    const plan = doublesPlanCore(fi);
+    try {
+      if (fi !== 0 || !retryDeviateNow()) return plan;
+      ctx.deviated = true;
+      const R = S.retry, turn = SCENE.currentBattle?.turn || 0;
+      const me = SCENE.getPlayerField()[0];
+      const enemies = SCENE.getEnemyField().filter(x => x && !x.isFainted());
+      if (!me || !plan) return plan;
+      if (enemies.length >= 2 && plan.target >= 0) {
+        const other = enemies.find(x => (x.getBattlerIndex?.() ?? -1) !== plan.target);
+        if (other) { log(`Nova tentativa ${R.n} (dupla): no turno ${turn} ${me.name} ataca ${other.name} em vez do mesmo alvo.`); return { ...plan, type: "move", target: other.getBattlerIndex() }; }
+      }
+      const usable = me.getMoveset().map((pm, i) => ({ pm, i, mv: pm?.getMove() })).filter(x => { try { return x.pm && x.pm.isUsable(me, false, true)[0]; } catch { return !!x.pm; } });
+      const e = enemies[0];
+      const alts = usable.filter(x => x.i !== plan.slot && x.mv && x.mv.category !== 2).map(x => ({ x, v: moveValue(me, e, x.mv).sc })).filter(o => o.v > 0).sort((a, b) => b.v - a.v);
+      if (alts.length) { log(`Nova tentativa ${R.n} (dupla): no turno ${turn} ${me.name} usa ${alts[0].x.mv.name} em vez de repetir.`); return { type: "move", slot: alts[0].x.i, target: e.getBattlerIndex?.() ?? -1 }; }
+    } catch (err) { console.warn(err); }
+    return plan;
+  }
+  function doublesPlanCore(fi) {
     if (!sceneOK() || !SCENE.currentBattle?.double) return null;
     const me = SCENE.getPlayerField()[fi];
     const ally = SCENE.getPlayerField()[1 - fi];

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.22.3
+// @version      0.22.4
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -1368,6 +1368,72 @@
     } catch (err) { console.warn(err); }
     return plan;
   }
+  // ---------------- v0.22.4: golpes de dois turnos que escondem o inimigo ----------------
+  // Log 14/12 (onda 115, Lysandre): Gyarados usou Bounce e o bot atacou 3 vezes no vazio (Fezandipiti e Cloyster
+  // agiam antes dele, com ele no ar). No jogo, golpe contra alvo escondido erra, menos os que têm HitsTagAttr
+  // daquele esconderijo (Thunder/Hurricane/Smack Down no ar, Earthquake debaixo da terra, Surf debaixo d'água).
+  const SEMI_TAGS = ["FLYING", "UNDERGROUND", "UNDERWATER", "HIDDEN"];
+  const semiTag = p => { try { for (const t of SEMI_TAGS) if (p.getTag && p.getTag(t)) return t; } catch {} return null; };
+  const hitsHidden = (mv, tag) => { try { return mv.getAttrs("HitsTagAttr").some(a => a.tagType === tag); } catch { return false; } };
+  const hidesUser = mv => { try { return !!(mv.isChargingMove && mv.isChargingMove() && mv.hasChargeAttr("SemiInvulnerableAttr")); } catch { return false; } };
+  function semiPlan(me, e, usable, o) {
+    const tag = semiTag(e);
+    let landMv = null;                                          // o golpe que vai cair no próximo turno
+    if (tag) {
+      try { const q = e.getMoveQueue?.()[0]; const id = q && (q.move ?? q); landMv = e.getMoveset().map(pm => pm?.getMove()).find(m => m && m.id === id) || null; } catch {}
+    }
+    // caso A: já está escondido e eu ajo antes dele descer -> só acerta golpe próprio pro esconderijo
+    // caso B: ele vai se esconder agora e eu sou mais lento -> meu ataque deste turno erra
+    const caseA = tag && o.faster;
+    const caseB = !tag && !o.faster && o.et?.top && o.et.top.p >= 0.8 && hidesUser(o.et.top.mv);
+    if (!caseA && !caseB) return null;
+    const turn = SCENE.currentBattle?.turn || 0;
+    const wv = SCENE.currentBattle?.waveIndex || 0;
+    const say = msg => { if (ctx.semiLogged !== `${wv}:${turn}`) { ctx.semiLogged = `${wv}:${turn}`; log(msg); } };
+    if (caseA) {
+      let hit = null;
+      for (const x of usable) {
+        if (!x.mv || x.mv.category === 2 || !hitsHidden(x.mv, tag)) continue;
+        const v = moveValue(me, e, x.mv);
+        if (v.dmg > 0 && (!hit || v.dmg > hit.dmg)) hit = { i: x.i, dmg: v.dmg, mv: x.mv };
+      }
+      if (hit) { say(`${e.name} está escondido (${tag}); ${hit.mv.name} acerta mesmo assim.`); return { type: "move", slot: hit.i }; }
+      // Protect: ele desce em cima da proteção
+      const pr = usable.find(x => PROTECT_IDS.has(x.mv?.id));
+      if (pr && ctx.protTurnS !== `${wv}:${turn - 1}`) {
+        ctx.protTurnS = `${wv}:${turn}`;
+        say(`${e.name} está escondido (${tag}); ${me.name} usa ${pr.mv.name} e ele desce na proteção.`);
+        return { type: "move", slot: pr.i };
+      }
+    }
+    // buff em mim mesmo: o turno é de graça (o inimigo não pode ser atingido)
+    let bestSet = null;
+    const myMoves = me.getMoveset().map(pm => pm?.getMove()).filter(Boolean);
+    for (const x of usable) {
+      if (x.mv?.category !== 2) continue;
+      let v = 0; try { v = setupValue(me, e, x.mv, myMoves, !!e.isBoss?.()); } catch {}
+      if (v >= 1 && (!bestSet || v > bestSet.v)) bestSet = { ...x, v };
+    }
+    // quanto o golpe que vai cair tira de mim
+    const land = landMv || (caseB ? o.et.top.mv : null);
+    const dmgTo = p => { if (!land) return 0; const d = simDamage(p, e, land, 1); return d == null ? 0 : d; };
+    const myDie = dmgTo(me) >= me.hp;
+    if (bestSet && !myDie) { say(`${e.name} vai ficar escondido neste turno; ${me.name} aproveita pra usar ${bestSet.mv.name}.`); return { type: "move", slot: bestSet.i }; }
+    // vou cair quando ele descer: troca por quem aguenta bem o golpe (a troca é antes, ele desce no reserva)
+    if (myDie && land && ctx.semiSw !== wv) {
+      let cand = null;
+      SCENE.getPlayerParty().forEach((p, i) => {
+        if (i === 0 || p.isFainted()) return;
+        const left = p.hp - hazardDamage(p) - dmgTo(p);
+        if (left < p.getMaxHp() * 0.4) return;
+        if (!cand || left / p.getMaxHp() > cand.f) cand = { i, f: left / p.getMaxHp(), name: p.name };
+      });
+      if (cand) { ctx.semiSw = wv; say(`${e.name} vai descer com ${land.name} e derrubar ${me.name}; trocando por ${cand.name}, que aguenta.`); return { type: "switch", target: cand.i }; }
+    }
+    if (bestSet) { say(`${e.name} vai ficar escondido; ${me.name} usa ${bestSet.mv.name}.`); return { type: "move", slot: bestSet.i }; }
+    return null;                                                // sem opção melhor: ataca normal
+  }
+
   function battlePlanCore() {
     if (!sceneOK() || SCENE.currentBattle?.double) return null;
     const me = SCENE.getPlayerField()[0];
@@ -1408,6 +1474,8 @@
     const faster = movesFirst(me, best.mv, e, eMove);
     const winning = faster ? tKill <= tDie : tKill < tDie;
 
+    // 0-) v0.22.4: inimigo no ar/subterrâneo/debaixo d'água (Bounce, Fly, Dig, Dive, Phantom Force)
+    try { const sp = semiPlan(me, e, usable, { faster, et, best }); if (sp) return sp; } catch (err) { console.warn(err); }
     // 0) vai morrer antes de agir: golpe de prioridade que derruba (Quick Attack, Aqua Jet, Sucker Punch...)
     if (!faster && tDie <= 1) {
       for (const x of usable) {
@@ -2181,7 +2249,8 @@
         const key = Object.keys(ITEM_BONUS).find(k => id === k || id.startsWith(k));
         if (key) sc += ITEM_BONUS[key];
         const nextKey = isKeyWave(wave + 1);
-        if (/REVIVE|SACRED_ASH/.test(id)) sc += fainted ? 50 : (nextKey ? 10 : -15);
+        // v0.22.4: Revive é usado na hora, não fica guardado; sem ninguém desmaiado não serve pra nada
+        if (/REVIVE|SACRED_ASH/.test(id)) sc += fainted ? 50 : -60;
         else if (POTION_SPEC[id]) {
           // vale pelo quanto cura de verdade: Potion (20 PV) no nível 80 quase não faz nada
           const g = potionGain(id, party);
@@ -2285,7 +2354,12 @@
     let buy = null, why = "";
     if (ctx.shopBuys < 4) {
       // Revive comum (metade da vida) custa bem menos; Max Revive só antes de luta importante ou com dinheiro sobrando
-      if (!buy && fainted) { buy = find(nextKey || money > reviveCost * 6 ? ["MAX_REVIVE", "REVIVE", "SACRED_ASH"] : ["REVIVE", "MAX_REVIVE", "SACRED_ASH"]); why = "reviver quem desmaiou"; }
+      // v0.22.4 (log 14/12, onda 109: comprou Max Revive e depois a recompensa grátis também era Max Revive):
+      // se as recompensas já trazem revive pra todo mundo que caiu, não compra
+      const nFaint = party.filter(p => p.isFainted()).length;
+      const freeRev = (h.options || []).reduce((n, o) => { const id = typeId(o.modifierTypeOption?.type); return n + (id === "SACRED_ASH" ? 6 : /REVIVE/.test(id) ? 1 : 0); }, 0);
+      if (fainted && freeRev >= nFaint && ctx.revSkipWave !== wave) { ctx.revSkipWave = wave; log(`Não vou comprar revive: a recompensa grátis já tem (${nFaint} desmaiado).`); }
+      if (!buy && fainted && freeRev < nFaint) { buy = find(nextKey || money > reviveCost * 6 ? ["MAX_REVIVE", "REVIVE", "SACRED_ASH"] : ["REVIVE", "MAX_REVIVE", "SACRED_ASH"]); why = "reviver quem desmaiou"; }
       // poção: em onda comum guarda dinheiro pra um Revive; antes de luta importante gasta o que precisar
       if (!buy && hurt) {
         // a poção mais barata que cura quase tudo do mais machucado; senão a que mais cura

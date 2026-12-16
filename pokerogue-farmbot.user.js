@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.22.5
+// @version      0.22.6
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -56,6 +56,7 @@
     slotDeSave: 4,
     // Antes de montar o time, gasta doces: passiva > redução de custo (até o máximo) > ovos
     gastarDoces: true,
+    variarTime: true,          // v0.22.6: cada run sorteia um time entre os de nota até 10% abaixo do melhor
     // Com "Habilitar Novas Tentativas" ligado no jogo: quantas vezes repetir a mesma onda quando o time cai (0 = nunca)
     tentativasPorOnda: 3,
 
@@ -546,7 +547,7 @@
     if (ops) log(`Doces: ${ops} compra(s) feita(s).`);
   }
   // Escolhe o melhor time que cabe nos pontos: poucos e fortes, tipos que se completam
-  function planTeam(ids, budget) {
+  function planTeam(ids, budget, rnd) {
     const gd = SCENE.gameData;
     const info = id => {
       const t = STARTER_EVO[id]; if (!t) return null;
@@ -572,8 +573,9 @@
       return v;
     };
     let best = null;
+    const all = [];
     const rec = (start, team, cost) => {
-      if (team.length) { const v = score(team); if (!best || v > best.v) best = { v, team: team.slice() }; }
+      if (team.length) { const v = score(team); all.push({ v, team: team.slice() }); if (!best || v > best.v) best = { v, team: team.slice() }; }
       if (team.length >= 4) return;
       for (let i = start; i < cands.length; i++) {
         const x = cands[i]; if (cost + x.cost > budget) continue;
@@ -581,6 +583,16 @@
       }
     };
     rec(0, [], 0);
+    // v0.22.6 (Leo, 15/12: "sortear entre os melhores"): sorteia entre os times com nota até 10% abaixo do melhor;
+    // quanto mais perto do melhor, mais chance. rnd é fixo na run, então o replanejamento depois dos doces dá o mesmo sorteio.
+    if (best && typeof rnd === "number" && CONFIG.variarTime) {
+      const floor = best.v * 0.9;
+      const pool = all.filter(t => t.v >= floor).sort((a, b) => b.v - a.v).slice(0, 40);
+      const w = pool.map(t => t.v - floor + best.v * 0.01);
+      const tot = w.reduce((a, b) => a + b, 0);
+      let r = rnd * tot;
+      for (let i = 0; i < pool.length; i++) { r -= w[i]; if (r <= 0) return { ...pool[i], pool: pool.length, bestV: best.v }; }
+    }
     return best;
   }
 
@@ -666,9 +678,10 @@
       const gd = SCENE.gameData;
       const ownedIds = () => (h.filteredStarterIds || []).filter(id => gd.dexData[id]?.caughtAttr && gd.starterData[id]);
       let budget = 10; try { budget = h.valueLimitLabel ? parseInt(String(h.valueLimitLabel.text).split("/")[1]) || 10 : 10; } catch {}
-      let plan = planTeam(ownedIds(), budget);
+      const rnd = Math.random();
+      let plan = planTeam(ownedIds(), budget, rnd);
       if (!plan) { stopBot("Não consegui escolher um time. Grave o time (botão 'Gravar time')."); return; }
-      if (CONFIG.gastarDoces) { await spendCandies(h, plan.team.map(x => x.id)); plan = planTeam(ownedIds(), budget) || plan; }
+      if (CONFIG.gastarDoces) { await spendCandies(h, plan.team.map(x => x.id)); plan = planTeam(ownedIds(), budget, rnd) || plan; }
       // limpa o time que já estiver montado
       try { while ((h.partyStarterIds || []).length) { h.popPartyStarter(h.partyStarterIds.length - 1); await sleep(150); } } catch {}
       const names = [];
@@ -683,7 +696,7 @@
         await sleep(300);
       }
       const got = (h.partyStarterIds || []).length;
-      log(`Time montado sozinho: ${names.join(", ")} (${got}/${plan.team.length}, nota ${Math.round(plan.v)}).`);
+      log(`Time montado sozinho: ${names.join(", ")} (${got}/${plan.team.length}, nota ${Math.round(plan.v)}${plan.bestV ? ` de ${Math.round(plan.bestV)}, sorteado entre ${plan.pool}` : ""}).`);
       if (!got) { stopBot("Não consegui adicionar o time. Grave o time (botão 'Gravar time') ou desligue o time automático."); return; }
       await press("SUBMIT");
     } finally { ctx.busy = false; }

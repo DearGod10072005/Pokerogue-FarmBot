@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.22.4
+// @version      0.22.5
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -194,8 +194,12 @@
     return power * (acc / 100) * stab;
   }
   // ---- versão com acesso ao jogo: considera tipo do inimigo, PP e imunidades ----
+  // v0.22.5 (Leo, 15/12: "proíbe ele de pegar Future Sight"): golpe proibido não é aprendido, não vem de TM,
+  // não ganha PP Up e não é usado. Aprender golpe novo troca ele primeiro (vale 0 no conjunto).
+  const BANNED_MOVES = new Set([248]);                          // 248 = Future Sight
+  const banned = mv => { try { return !!mv && BANNED_MOVES.has(mv.id); } catch { return false; } };
   function evalMove(pokemon, mv, enemies) {
-    if (!mv || mv.category === 2) return 0; // golpe de status
+    if (!mv || mv.category === 2 || banned(mv)) return 0; // golpe de status / proibido
     if (/\(N\)\s*$/.test(mv.name || "")) return 0; // golpe marcado (N) = não funciona no jogo
     let power = mv.power > 0 ? mv.power : 60;
     const t = MOVES[(mv.name || "").toLowerCase()];
@@ -361,7 +365,15 @@
     if (!["OPTION_SELECT", "CONFIRM", "MESSAGE"].includes(to)) ctx.lastMainMode = to;
     if (to === "COMMAND") ctx.inRun = true;
     if (to === "TITLE") {
-      if (ctx.inRun) {
+      // v0.22.5 (log 15/12): voltar pro título com o time vivo (ex.: tecla na onda 1) não é derrota; não entra no histórico
+      const parts = String(ctx.lastTeam || "").split(", ").filter(Boolean);
+      const alive = parts.length && parts.some(x => !/ 0\/\d+$/.test(x));
+      if (ctx.inRun && alive && ctx.lastWave >= 200) {
+        S.runs++; S.wins = (S.wins || 0) + 1; S.retry = null; S.lastFaint = null; persist();
+        log(`VITÓRIA! Run ganha na onda ${ctx.lastWave}. Vitórias: ${S.wins} de ${S.runs} runs. Time: ${ctx.lastTeam}`);
+      }
+      else if (ctx.inRun && alive) log(`Voltou pro título na onda ${ctx.lastWave} com o time de pé; não conto como derrota.`);
+      else if (ctx.inRun) {
         S.runs++; S.retry = null; S.lastFaint = null; persist();
         log(`Run terminou na onda ${ctx.lastWave}. Runs: ${S.runs}. Último time: ${ctx.lastTeam || "?"} | Último inimigo: ${ctx.lastEnemy || "?"}`);
         try { deathSummary(); } catch (e) { console.warn(e); }
@@ -764,11 +776,14 @@
     // golpe de crítico garantido (Flower Trick, Wicked Blow, Surging Strikes...): simula já com crítico
     let crit = false; try { crit = !!mv.hasAttr && mv.hasAttr("CritOnlyAttr"); } catch {}
     if (roll === undefined) { let pl = false; try { pl = !!(e.isPlayer && e.isPlayer()); } catch {} roll = pl ? 1 : 0.9; }
+    // v0.22.5: Fissure/Sheer Cold/Guillotine/Horn Drill falham contra chefe (isBossImmune) e contra nível maior (log 15/12: Fissure no Eternatus)
+    try { if (mv.hasAttr && mv.hasAttr("OneHitKOAttr") && (e.isBoss?.() || (e.level || 0) > (pokemon.level || 0))) return 0; } catch {}
     try { const r = e.getAttackDamage({ source: pokemon, move: mv, simulated: true, isCritical: crit }); return r && !r.cancelled ? Math.floor((r.damage || 0) * roll) * hitsOf(pokemon, mv) : 0; } catch { return null; }
   }
   // Efeito extra do golpe (lido dos atributos do próprio golpe, vale pra golpes exclusivos também):
   // chance de status/flinch, dreno de vida, recuo, crítico alto, golpes que se sacrificam, ataque atrasado...
   function fxMult(me, e, mv, dmg, kos) {
+    if (banned(mv)) return 0;
     const has = n => { try { return !!mv.hasAttr && mv.hasAttr(n); } catch { return false; } };
     const c = mv.chance > 0 ? mv.chance / 100 : 0;
     const maxHp = (() => { try { return me.getMaxHp(); } catch { return me.hp || 1; } })();
@@ -813,6 +828,8 @@
     try {
       const b = SCENE.currentBattle;
       if (!b || b.battleType !== 0 || b.trainer) return null; // só selvagem
+      // v0.22.5 (log 15/12, onda 200): tentou capturar o E-Max Eternatus e perdeu 2 Pokémon enfraquecendo. Chefe final: só luta.
+      try { if (SCENE.gameMode?.isBattleClassicFinalBoss?.(b.waveIndex)) return null; } catch {}
       const enemies = SCENE.getEnemyField().filter(p => p && p.isActive(true));
       if (enemies.length !== 1) return null;                 // não dá pra capturar com 2 inimigos
       const e = enemies[0];
@@ -1222,7 +1239,7 @@
       const pw = (p.level || 1) * 1000 + statSum(p);
       p.getMoveset().forEach((pm, slot) => {
         const mv = pm?.getMove();
-        if (!mv || mv.category === 2 || (mv.power || 0) < 60) return;
+        if (!mv || mv.category === 2 || (mv.power || 0) < 60 || banned(mv)) return;
         let max = 0, ups = 0; try { max = pm.getMovePp(); ups = pm.ppUp || 0; } catch {}
         if (max <= 0 || ups >= 3) return;
         const v = pw * (mv.power / 100) * (16 / Math.max(5, max));   // menos PP = mais precisa
@@ -1362,7 +1379,7 @@
       if (R.n >= 3 || plan.type !== "move" || !alts.length) {
         let best = -1, bm = -99;
         SCENE.getPlayerParty().forEach((p, i) => { if (i === 0 || p.isFainted()) return; const m = matchup(p, e, true); if (m > bm) { bm = m; best = i; } });
-        if (best > 0 && plan.type !== "switch") { log(`Nova tentativa ${R.n}: no turno ${turn} troco por ${SCENE.getPlayerParty()[best].name} em vez de repetir.`); return { type: "switch", target: best }; }
+        if (best > 0 && plan.type !== "switch") return { type: "switch", target: best, why: `Nova tentativa ${R.n}: no turno ${turn} troco por ${SCENE.getPlayerParty()[best].name} em vez de repetir.` };
       }
       if (alts.length) { log(`Nova tentativa ${R.n}: no turno ${turn} uso ${alts[0].x.mv.name} em vez de repetir a jogada que perdeu.`); return { type: "move", slot: alts[0].x.i }; }
     } catch (err) { console.warn(err); }
@@ -2248,6 +2265,11 @@
         let sc = (t?.tier ?? 0) * 8 + (o.modifierTypeOption?.upgradeCount || 0) * 3;
         const key = Object.keys(ITEM_BONUS).find(k => id === k || id.startsWith(k));
         if (key) sc += ITEM_BONUS[key];
+        // v0.22.5 (log 15/12, ondas 139 e 157): Tera Shard escolhido sem ninguém pra usar; agora só vale se alguém aproveita
+        if (/TERA_SHARD/.test(id) && typeof t?.teraType === "number") {
+          const use = party.some(p => { try { return !p.isFainted() && p.getTeraType() !== t.teraType && p.getMoveset().some(pm => { const mv = pm?.getMove(); return mv && mv.type === t.teraType && mv.category !== 2; }); } catch { return false; } });
+          if (!use) sc -= 40;
+        }
         const nextKey = isKeyWave(wave + 1);
         // v0.22.4: Revive é usado na hora, não fica guardado; sem ninguém desmaiado não serve pra nada
         if (/REVIVE|SACRED_ASH/.test(id)) sc += fainted ? 50 : -60;
@@ -2591,7 +2613,10 @@
     const id = ctx.lastRewardId || "";
     if (/REVIVE|SACRED_ASH/.test(id)) {                       // revive primeiro o mais forte (shiny ganha um extra pela sorte)
       const rv = i => { const p = party[i]; let l = 0; try { l = p.getLuck ? p.getLuck() : 0; } catch {} return ((p.level || 0) * 1000 + statSum(p)) * (1 + 0.1 * l); };
-      return idx.filter(i => party[i].isFainted()).sort((a, b) => rv(b) - rv(a)).concat(idx);
+      const fl = idx.filter(i => party[i].isFainted()).sort((a, b) => rv(b) - rv(a));
+      // v0.22.5 (log 15/12): Max Revive na onda 197 não reviveu a Ursaluna e nada apareceu no log; agora registra o alvo
+      if (fl.length) log(`${id} em ${party[fl[0]].name}.`); else log(`${id}: ninguém desmaiado.`);
+      return fl.concat(idx);
     }
     if (/^FULL_HEAL/.test(id)) return idx.filter(i => !party[i].isFainted() && party[i].status?.effect).concat(idx.filter(i => !party[i].isFainted()));
     if (/POTION|FULL_RESTORE|FULL_HEAL/.test(id)) return idx.filter(i => !party[i].isFainted()).sort((a, b) => hpr(party[a]) - hpr(party[b])).concat(idx);
@@ -2820,6 +2845,13 @@
           // v0.22.1: "Tentar a batalha de novo?" (opção Habilitar Novas Tentativas). Até CONFIG.tentativasPorOnda na mesma onda.
           if (ph && ph.phaseName === "GameOverPhase") {
             const wv = SCENE.currentBattle?.waveIndex || ctx.lastWave || 0;
+            // v0.22.5 (log 15/12): a mesma pergunta voltou 2 s depois (o 1º Sim não pegou) e contou 2 tentativas.
+            // Dentro de 10 s da última resposta na mesma onda, só repete a resposta sem contar de novo.
+            if (ctx.retryAns && ctx.retryAns.w === wv && Date.now() - ctx.retryAns.at < 10000) {
+              ctx.retryAns.at = Date.now();
+              if (ctx.retryAns.yes) await press("ACTION"); else { await press("DOWN"); await press("ACTION"); }
+              return;
+            }
             if (!S.retry || S.retry.w !== wv) S.retry = { w: wv, n: 0 };
             if (S.retry.n < CONFIG.tentativasPorOnda) {
               S.retry.n++;
@@ -2827,9 +2859,11 @@
               S.retry.prevFaint = S.retry.cur || (S.lastFaint && S.lastFaint.w === wv ? S.lastFaint.t : 1); S.retry.cur = 0;
               persist();
               log(`Time caiu na onda ${wv}; tentando a luta de novo (${S.retry.n}/${CONFIG.tentativasPorOnda}).`);
+              ctx.retryAns = { w: wv, at: Date.now(), yes: true };
               await press("ACTION");                // Sim
             } else {
               log(`Onda ${wv}: já tentei ${CONFIG.tentativasPorOnda} vezes; encerrando a run.`);
+              ctx.retryAns = { w: wv, at: Date.now(), yes: false };
               await press("DOWN"); await press("ACTION"); // Não
             }
             return;

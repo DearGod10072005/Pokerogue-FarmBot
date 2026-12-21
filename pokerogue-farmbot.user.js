@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.22.6
+// @version      0.23.0
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -396,9 +396,30 @@
     const kind = ctx.lastKind || "?";
     const cat = /treinador/.test(kind) ? "treinador" : ctx.lastBoss ? "chefe" : /encontro/.test(kind) ? "evento" : "selvagem";
     const gap = ctx.lvGap ? `nível médio do time ${ctx.lvGap.me} x inimigo ${ctx.lvGap.en}` : "";
-    let money = ""; try { money = `₽${SCENE.money}`; } catch {}
-    log(`RESUMO: morreu na onda ${ctx.lastWave} (${kind}). Quem mais derrubou: ${top || "?"}. ${gap}. Dinheiro ${money}.`);
-    S.history = (S.history || []).concat([{ w: ctx.lastWave, cat, k: kind, top: Object.keys(by)[0] || "?", gap: ctx.lvGap || null }]).slice(-30);
+    // v0.23: dinheiro do começo da onda (no fim da run o jogo já zerou) e causa provável
+    const ws = ctx.waveStart && ctx.waveStart.w >= (ctx.lastWave || 0) - 1 ? ctx.waveStart : null;
+    const money = ws ? `₽${ws.money}` : "?";
+    const causes = [];
+    if (ctx.lvGap && ctx.lvGap.me < ctx.lvGap.en - 1) causes.push(`time ${ctx.lvGap.en - ctx.lvGap.me} níveis abaixo`);
+    const sweep = Object.entries(by).sort((a, b) => b[1] - a[1])[0];
+    if (sweep && sweep[1] >= 3) causes.push(`${sweep[0]} derrubou ${sweep[1]} sozinho (faltou resposta pra ele)`);
+    if (ws && ws.down >= 2) causes.push(`já começou a onda com ${ws.down} desmaiados`);
+    else if (ws && ws.hp < 0.6) causes.push(`começou a onda com ${Math.round(ws.hp * 100)}% da vida total`);
+    if (ws && ws.down >= 1 && ws.money < 3000) causes.push("sem dinheiro pra reviver");
+    if ((ctx.catchFaints || 0) >= 1 && ctx.catchFaintWave === ctx.lastWave) causes.push("perdeu Pokémon tentando capturar");
+    if (ctx.lastBoss && !/treinador/.test(kind)) causes.push("chefe selvagem");
+    const cause = causes.length ? causes.join("; ") : "luta equilibrada que virou (veja as últimas jogadas acima)";
+    log(`RESUMO: morreu na onda ${ctx.lastWave} (${kind}). Quem mais derrubou: ${top || "?"}. ${gap}. Dinheiro no começo da onda ${money}.`);
+    log(`CAUSA PROVÁVEL: ${cause}.`);
+    // relatório guardado à parte (as últimas 15 mortes, com as últimas jogadas), pra não se perder quando o log gira
+    try {
+      const lines = (() => { try { return logLines.slice(); } catch { return []; } })();
+      const plays = lines.filter(l => /\sT(\(dupla\))?:|Mandando|trocando|Nova tentativa/.test(l)).slice(-10);
+      const reps = (() => { try { return load("deaths", []); } catch { return []; } })();
+      reps.push({ at: new Date().toLocaleString(), wave: ctx.lastWave, kind, top, gap: ctx.lvGap || null, money, cause, team: ctx.lastTeam || "", enemy: ctx.lastEnemy || "", plays });
+      save("deaths", reps.slice(-15));
+    } catch (e) { console.warn(e); }
+    S.history = (S.history || []).concat([{ w: ctx.lastWave, cat, k: kind, top: Object.keys(by)[0] || "?", gap: ctx.lvGap || null, cause: causes[0] ? causes[0].replace(/[0-9]+/g, "N").replace(/^.* derrubou N sozinho.*$/, "um inimigo varreu o time") : "equilibrada" }]).slice(-30);
     persist();
     const h = S.history;
     if (h.length >= 3) {
@@ -406,6 +427,9 @@
       const cats = {}; for (const x of h) cats[x.cat] = (cats[x.cat] || 0) + 1;
       const under = h.filter(x => x.gap && x.gap.me < x.gap.en).length;
       const buckets = {}; for (const x of h) { const b = `${Math.floor(x.w / 25) * 25}-${Math.floor(x.w / 25) * 25 + 24}`; buckets[b] = (buckets[b] || 0) + 1; }
+      const cz = {}; for (const x of h) if (x.cause) cz[x.cause] = (cz[x.cause] || 0) + 1;
+      const czs = Object.entries(cz).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k, v]) => `${k} (${v})`).join(", ");
+      if (czs) log(`CAUSAS MAIS COMUNS: ${czs}.`);
       log(`HISTÓRICO (${h.length} runs): onda média ${avg}, melhor ${Math.max(...h.map(x => x.w))}. Mortes por tipo: ${Object.entries(cats).map(([k, v]) => `${k} ${v}`).join(", ")}. Por faixa: ${Object.entries(buckets).sort((a, b) => parseInt(a[0]) - parseInt(b[0])).map(([k, v]) => `${k}: ${v}`).join(", ")}. Time com nível menor que o inimigo em ${under} de ${h.length}.`);
     }
     ctx.runFaints = [];
@@ -426,7 +450,13 @@
           const kind = b.trainer ? `treinador ${b.trainer.config?.name || b.trainer.name || ""}` : (b.battleType === 3 ? "encontro misterioso" : "selvagem");
           ctx.lastTeam = SCENE.getPlayerParty().map(pkDesc).join(", ");
           ctx.lastKind = kind; ctx.lastBoss = SCENE.getEnemyParty().some(p => p.isBoss && p.isBoss());
-          try { const ep = SCENE.getEnemyParty(), pp = SCENE.getPlayerParty().filter(p => !p.isFainted()); ctx.lvGap = { me: Math.round(pp.reduce((a, p) => a + p.level, 0) / Math.max(1, pp.length)), en: Math.round(ep.reduce((a, p) => a + p.level, 0) / Math.max(1, ep.length)) }; } catch {}
+          try {
+            const ep = SCENE.getEnemyParty().filter(p => p && p.level > 0), pp = SCENE.getPlayerParty().filter(p => !p.isFainted());
+            // v0.23 (relatório de morte): evento sem inimigo não zera o nível do inimigo; guarda dinheiro e estado do time no começo da onda
+            if (ep.length) ctx.lvGap = { me: Math.round(pp.reduce((a, p) => a + p.level, 0) / Math.max(1, pp.length)), en: Math.round(ep.reduce((a, p) => a + p.level, 0) / ep.length) };
+            const all = SCENE.getPlayerParty();
+            ctx.waveStart = { w: wv, money: SCENE.money || 0, down: all.filter(p => p.isFainted()).length, hp: all.reduce((a, p) => a + p.hp, 0) / Math.max(1, all.reduce((a, p) => a + p.getMaxHp(), 0)) };
+          } catch {}
           if (wv === 1 || !ctx.runFaints) ctx.runFaints = [];
           log(`Onda ${wv} (${kind}${b.double ? ", dupla" : ""}) | Inimigos: ${en || "-"} | Time: ${ctx.lastTeam} | ₽${SCENE.money}`);
         }
@@ -881,6 +911,7 @@
         if (ctx.faintWave !== ctx.wave) { ctx.faintWave = ctx.wave; ctx.faintStart = faintedNow; }
         const lost = faintedNow - (ctx.faintStart || 0);
         const bossNotRare = !rare && e.isBoss?.();
+        if (lost >= 1) { ctx.catchFaints = lost; ctx.catchFaintWave = ctx.wave; }
         if (bossNotRare || lost >= (rare ? 2 : 1)) {
           if (!ctx.stopCatchLogged) { ctx.stopCatchLogged = true; log(bossNotRare ? `${e.name} é chefe e não é raro: vou lutar em vez de capturar.` : `${e.name}: já perdi ${lost} Pokémon tentando capturar; vou lutar.`); }
           return null;
@@ -1204,12 +1235,16 @@
     const cur = matchup(me, e);
     // trocar zera os buffs: com buff acumulado só troca se for MUITO melhor
     const buffed = posStages(me);
-    let best = -1, bestM = cur + 2 + (buffed >= 2 ? 3 : 0);    // só troca se for bem melhor
+    // v0.23 (lutas fixas: rival, líderes, Elite 4, campeão, chefe final): começa com quem tem o melhor confronto,
+    // mesmo que só um pouco melhor
+    const key = isKeyWave(SCENE.currentBattle?.waveIndex || 0);
+    let best = -1, bestM = cur + (key ? 1 : 2) + (buffed >= 2 ? 3 : 0);    // só troca se for bem melhor
     SCENE.getPlayerParty().forEach((p, i) => {
       if (i === fi || p.isFainted() || p.isOnField?.()) return;
       const m = matchup(p, e, true);
       if (m > 0 && m >= bestM) { bestM = m; best = i; }
     });
+    if (best >= 0 && key) log(`Luta fixa (onda ${SCENE.currentBattle?.waveIndex}): começo com ${SCENE.getPlayerParty()[best].name}, que tem o melhor confronto contra ${e.name}.`);
     return best;
   }
   // Quanto um golpe de buff ajuda agora: ataque principal, velocidade (se ainda é mais lento), defesa do lado que o
@@ -1533,6 +1568,19 @@
         if (ctx.sacLogged !== `${wv}:${me.id}`) { ctx.sacLogged = `${wv}:${me.id}`; log(`${me.name} ${lowHp ? "está quase sem vida" : "ainda bate antes"}: não troca (o próximo entra de graça quando ele cair).`); }
       }
     } catch {}
+    // v0.23: vai cair de qualquer jeito e o ataque não derruba: a última ação vale mais como status/armadilha
+    // (paralisar/queimar/Toxic no ás, Stealth Rock contra treinador com reserva) do que um golpe fraco
+    if (sacrifice && faster && best.dmg < e.hp) {
+      try {
+        const left = e.hp / Math.max(1, e.getMaxHp());
+        const hz = SCENE.currentBattle?.trainer ? hazardPick(me, e, usable, { tDie: 9, tKill: 9 }) : null;
+        if (hz && !HAZARD_CLEAR.has(hz.mv?.id) && best.dmg < e.hp * 0.5) return { type: "move", slot: hz.i, why: `${me.name} vai cair: deixa ${hz.mv.name} pro resto do time.` };
+        if (left > 0.5 && best.dmg < e.hp * 0.4) {
+          const st = statusMovePick(me, e, usable, { faster: true, tKill: 9, boss: !!e.isBoss?.() });
+          if (st) return { type: "move", slot: st.i, why: `${me.name} vai cair: usa ${st.mv.name} em ${e.name} (${st.kind}) pra ajudar quem entra.` };
+        }
+      } catch (err) { console.warn(err); }
+    }
     if (!sacrifice && !winning && (tDie <= 1 || (regen && tDie <= 2)) && ctx.swCount < maxSw) {
       let cand = null;
       SCENE.getPlayerParty().forEach((p, i) => {
@@ -1701,7 +1749,11 @@
   const BOOST_CLEAR = { 114: "haze", 499: "smog", 576: "topsy", 46: "phaze", 18: "phaze", 525: "phaze", 509: "phaze" };
   function boostReact(me, e, usable, info) {
     const st = i => { try { return e.getStatStage(i); } catch { return 0; } };
-    const off = Math.max(0, st(1)) + Math.max(0, st(3)) + Math.max(0, st(5));
+    let off = Math.max(0, st(1)) + Math.max(0, st(3)) + Math.max(0, st(5));
+    // v0.23: defesa buffada do lado que eu bato (Cosmic Power do Eternatus, Iron Defense, Calm Mind, escudo do chefe)
+    // também conta quando eu não derrubo logo
+    let myDef = 2; try { myDef = me.getStat(1) >= me.getStat(3) ? 2 : 4; } catch {}
+    if (Math.max(0, st(myDef)) >= 2 && info.tKill >= 3) off += Math.max(0, st(myDef));
     if (off < 2) return null;
     if (info.faster && info.tKill <= 1) return null;                    // derruba antes: nem precisa
     let bench = 0; try { bench = SCENE.getEnemyParty().filter(p => p && !p.isFainted() && !p.isOnField()).length; } catch {}
@@ -2067,6 +2119,20 @@
     } catch {}
     const threats = enemies.map(e => { try { return withTera(e, () => threatOf(e, me)) || 0; } catch { return 0; } });
     const maxIn = Math.max(0, ...threats), sumIn = threats.reduce((a, b) => a + b, 0);
+    // v0.23: inimigo buffado em luta dupla também leva Haze/Clear Smog/Topsy-Turvy (antes só em luta simples)
+    try {
+      let bestBr = null;
+      enemies.forEach((e, k) => {
+        let bd = 0; for (const x of usable) if (x.mv && x.mv.category !== 2) bd = Math.max(bd, simDamage(e, me, x.mv) || 0);
+        const tKill = bd > 0 ? Math.ceil(e.hp / bd) : 99, tDie = threats[k] > 0 ? Math.ceil(me.hp / Math.max(1, sumIn)) : 99;
+        const br = boostReact(me, e, usable, { tDie, tKill, faster: outspeeds(me, e) });
+        if (br && (!bestBr || br.v > bestBr.v)) bestBr = { ...br, e };
+      });
+      if (bestBr) {
+        if (ctx.brTurn !== `${turn}:${me.id}`) { ctx.brTurn = `${turn}:${me.id}`; log(`  T(dupla): ${bestBr.why}`); }
+        return { type: "move", slot: bestBr.i, target: bestBr.k === "haze" ? -1 : (bestBr.e.getBattlerIndex?.() ?? -1) };
+      }
+    } catch (err) { console.warn(err); }
     const pid = me.id;
     ctx.protTurn = ctx.protTurn || {};
     // Fake Out no 1º turno no inimigo mais perigoso (o parceiro bate de graça); não repete no mesmo alvo
@@ -3314,7 +3380,12 @@
     };
     panel.querySelector("#fb-dl").onclick = () => {
       const a = document.createElement("a");
-      a.href = URL.createObjectURL(new Blob([logLines.join("\n")], { type: "text/plain" }));
+      // v0.23: o arquivo leva também os relatórios das últimas mortes (ficam guardados mesmo quando o log gira)
+      const reps = load("deaths", []);
+      const extra = reps.length ? ["", "===== RELATÓRIOS DAS ÚLTIMAS MORTES =====", ...reps.flatMap(r => [
+        `--- ${r.at} | onda ${r.wave} (${r.kind}) | ${r.money} | nível ${r.gap ? r.gap.me + " x " + r.gap.en : "?"}`,
+        `Causa provável: ${r.cause}`, `Quem derrubou: ${r.top || "?"}`, `Time: ${r.team}`, `Inimigo: ${r.enemy}`, ...r.plays.map(x => "  " + x)])] : [];
+      a.href = URL.createObjectURL(new Blob([logLines.concat(extra).join("\n")], { type: "text/plain" }));
       a.download = "pokerogue-farmbot-log.txt"; a.click();
     };
     // Leva o time gravado, os contadores e as configurações do jogo pro servidor (arquivo bot-state.json)

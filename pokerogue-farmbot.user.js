@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.24.9
+// @version      0.24.10
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -124,7 +124,7 @@
 
   // ---------------- estado persistente ----------------
   // v0.24.3 (Leo pediu): versão no painel. Lê do Tampermonkey; se não der, usa a escrita aqui (manter igual ao @version).
-  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.9"; })();
+  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.10"; })();
   const LS = "farmbot_v1_";
   const load = (k, d) => { try { const v = localStorage.getItem(LS + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
   const save = (k, v) => localStorage.setItem(LS + k, JSON.stringify(v));
@@ -2478,6 +2478,8 @@
     }
     return best;
   }
+  // limite de nível da onda 200 (mesma conta do jogo, getMaxExpLevel): passar dele fortalece o Dynamax Cannon
+  const FINAL_CAP = () => { if (CONFIG.modoDeJogo !== "classico") return 99999; const d = 200, base = (1 + d / 2 + Math.pow(d / 25, 2)) * 1.2; return Math.ceil(base / 2) * 2 + 2; };
   const freeHealNext = w => CONFIG.modoDeJogo === "classico" && w > 0 && w % 10 === 0 && w < 200;
   // preço do Revive na loja desta onda (a loja aparece junto com as recompensas); sem loja, estima pela onda
   function shopReviveCost() {
@@ -2541,7 +2543,8 @@
         if (wave < 60 && /^(EXP_SHARE|EXP_CHARM|SUPER_EXP_CHARM|LUCKY_EGG|GOLDEN_EGG|RARE_CANDY|RARER_CANDY)$/.test(id)) sc += wave < 50 ? 25 : 15;
         // Rare Candy ignora o limite de nível: com o time travado no limite, é o único jeito de subir antes da luta
         if (/^(RARE_CANDY|RARER_CANDY)$/.test(id)) {
-          try { const cap = SCENE.getMaxExpLevel(); if (party.some(p => !p.isFainted() && p.level >= cap)) sc += 10; } catch {}
+          try { const cap = SCENE.getMaxExpLevel(); if (party.some(p => !p.isFainted() && p.level >= cap && p.level < FINAL_CAP())) sc += 10; } catch {}
+          if (!party.some(p => !p.isFainted() && p.level < FINAL_CAP())) sc -= 60;   // v0.24.9: ninguém pode subir sem ajudar o Dynamax Cannon
         }
         // v0.21: antes das lutas fixas do começo (líder da 50, rival da 55) o time costuma chegar 3-4 níveis atrás
         if (wave >= 40 && wave < 56 && /^(RARE_CANDY|RARER_CANDY)$/.test(id)) {
@@ -2915,9 +2918,14 @@
       // Rare Candy passa do limite de nível da onda (o EXP para no limite, o doce não): vai pro mais forte que já
       // está travado no limite; se ninguém está no limite, pro mais atrasado (ele ainda ganha EXP normal depois).
       let cap = 9999; try { cap = SCENE.getMaxExpLevel(); } catch {}
-      const capped = alive.filter(i => lvl(i) >= cap);
-      order = capped.length ? byPower(capped).concat(alive.filter(i => lvl(i) < cap).sort((a, b) => lvl(a) - lvl(b)))
-                            : alive.slice().sort((a, b) => lvl(a) - lvl(b));
+      // v0.24.9 (código do jogo): o Dynamax Cannon do E-Max Eternatus bate até 2x mais em quem passa do limite da
+      // onda 200 (dobra com 10 níveis acima). Ninguém passa do limite final por doce.
+      const fcap = FINAL_CAP();
+      const room = alive.filter(i => lvl(i) < fcap);
+      if (!room.length) { log(`Rare Candy: todo mundo já está no nível ${fcap} (passar disso deixa o Dynamax Cannon mais forte); voltando.`); return []; }
+      const capped = room.filter(i => lvl(i) >= cap);
+      order = capped.length ? byPower(capped).concat(room.filter(i => lvl(i) < cap).sort((a, b) => lvl(a) - lvl(b)))
+                            : room.slice().sort((a, b) => lvl(a) - lvl(b));
     } else if (/LUCKY_EGG|GOLDEN_EGG/.test(id)) order = alive.slice().sort((a, b) => lvl(a) - lvl(b)); // EXP pro mais atrasado
     else if (/^MINT/.test(id) && typeof rt.nature === "number") {
       const gainOf = i => natureScore(party[i], rt.nature) - natureScore(party[i], natureOf(party[i]));

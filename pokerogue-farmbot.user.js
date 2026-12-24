@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.24.1
+// @version      0.24.2
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -2777,7 +2777,10 @@
   async function scenePartyAct() {
     const h = SCENE.ui.getHandler();
     if (typeof h.partyUiMode !== "number") return false;
-    if (ctx.sameModeActs === 0) ctx.partyTried = new Set();
+    // v0.24.2 (Leo, 23/12: "fica selecionando o sumário do Toedscruel"): abrir o Resumo e voltar zerava a lista de
+    // quem já foi tentado, e o bot escolhia o mesmo Pokémon pra sempre. Agora a lista vale pra onda/turno/tela.
+    const pkey = `${SCENE.currentBattle?.waveIndex || 0}:${SCENE.currentBattle?.turn || 0}:${h.partyUiMode}`;
+    if (ctx.partyKey !== pkey || (ctx.sameModeActs === 0 && ctx.prevMode !== "SUMMARY")) { ctx.partyKey = pkey; ctx.partyTried = new Set(); }
     if (h.optionsMode) { await press("CANCEL"); await sleep(250); }  // fecha menu aberto de tentativa anterior
     const cands = [...new Set(partyCandidates())].filter(i => !ctx.partyTried.has(i));
     if (!cands.length) {
@@ -2818,6 +2821,11 @@
     }
     if (h.partyUiMode === 5 && ctx.moveOpt > 0) await press("DOWN", ctx.moveOpt);   // escolhe o golpe (PP Up/Ether)
     ctx.moveOpt = -1;
+    // a 1ª opção tem que ser a ação (Mandar/Passar/Reviver/Aplicar/Ensinar...); se for Resumo/Pokédex, esse não serve
+    try {
+      const o0 = Array.isArray(h.options) ? h.options[0] : undefined;
+      if (h.optionsMode && (o0 === 6 || o0 === 7 || o0 === -1)) { await press("CANCEL"); await sleep(200); return true; }   // 6 SUMMARY, 7 POKEDEX
+    } catch {}
     if (getMode() === "PARTY") await press("ACTION"); // 1ª opção: Mandar / Aplicar / Ensinar
     if ([0, 1, 2].includes(h.partyUiMode)) log(`Mandando ${targetName || "Pokémon " + (target + 1)} pra batalha.`);
     return true;

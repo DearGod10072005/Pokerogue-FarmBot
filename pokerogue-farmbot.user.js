@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.24.5
+// @version      0.24.6
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -122,7 +122,7 @@
 
   // ---------------- estado persistente ----------------
   // v0.24.3 (Leo pediu): versão no painel. Lê do Tampermonkey; se não der, usa a escrita aqui (manter igual ao @version).
-  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.5"; })();
+  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.6"; })();
   const LS = "farmbot_v1_";
   const load = (k, d) => { try { const v = localStorage.getItem(LS + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
   const save = (k, v) => localStorage.setItem(LS + k, JSON.stringify(v));
@@ -1224,6 +1224,19 @@
     }
     return best;
   }
+  // Contra um chefe só (fase 2 do chefe final): dano por turno, quantos golpes aguenta e o total que causa antes de cair
+  function bossLifeValue(p, e) {
+    let d = 0;
+    for (const pm of p.getMoveset()) {
+      const mv = pm?.getMove();
+      try { if (!pm || !pm.isUsable(p, false, true)[0]) continue; } catch {}
+      if (!mv || mv.category === 2 || banned(mv)) continue;
+      d = Math.max(d, (simDamage(e, p, mv) || 0) * (mv.accuracy > 0 ? mv.accuracy / 100 : 1));
+    }
+    const t = threatOf(e, p);
+    const life = t > 0 ? Math.min(6, p.hp / t) : 6;
+    return { d, life, v: d * Math.max(1, life) };
+  }
   // Quão bem p se sai contra e (positivo = vence com folga). freeEntry = entrou sem levar golpe.
   function matchup(p, e, entry = false) {
     let dmg = 0, prioKo = false;
@@ -1545,7 +1558,8 @@
     const threat = et.pKo >= 0.99 ? Math.max(et.max, me.hp) : et.exp;
     if (et.top && ctx.etLogged !== `${SCENE.currentBattle?.turn}:${e.id}`) {
       ctx.etLogged = `${SCENE.currentBattle?.turn}:${e.id}`;
-      try { log(`  ${e.name} deve usar ${et.top.mv.name} (~${Math.round(et.top.p * 100)}%)${et.pKo > 0 ? `; chance de me derrubar ${Math.round(et.pKo * 100)}%` : ""}.`); } catch {}
+      if (recharging(e)) log(`  ${e.name} está recarregando (Eternabeam/Hyper Beam): não age neste turno.`);
+      else try { log(`  ${e.name} deve usar ${et.top.mv.name} (~${Math.round(et.top.p * 100)}%)${et.pKo > 0 ? `; chance de me derrubar ${Math.round(et.pKo * 100)}%` : ""}.`); } catch {}
     }
     const tKill = best.dmg > 0 ? Math.ceil(e.hp / best.dmg) : 99;
     let tDie = threat > 0 ? Math.ceil(me.hp / threat) : 99;
@@ -2110,7 +2124,7 @@
     const plan = doublesPlanCore(fi);
     try {
       const d1 = retryDeviateNow(), d2 = finalP2DeviateNow();
-      if (fi !== 0 || !(d1 || d2)) return plan;
+      if (fi !== 0 || !(d1 || d2) || plan?.type === "switch") return plan;
       ctx.deviated = true; if (d2) ctx.p2Dev = true;
       const R = S.retry, turn = SCENE.currentBattle?.turn || 0;
       const me = SCENE.getPlayerField()[0];
@@ -2151,7 +2165,8 @@
       const hx = healPick(me, usable, inc, true, 99);
       if (hx && me.hp / me.getMaxHp() < 0.4) { log(`  T(dupla): ${me.name} usa ${hx.mv.name} pra se curar.`); return { type: "move", slot: hx.i, target: -1 }; }
     } catch {}
-    const threats = enemies.map(e => { try { return withTera(e, () => threatOf(e, me)) || 0; } catch { return 0; } });
+    // v0.24.6: inimigo recarregando (Eternabeam/Hyper Beam) não bate neste turno
+    const threats = enemies.map(e => { if (recharging(e)) return 0; try { return withTera(e, () => threatOf(e, me)) || 0; } catch { return 0; } });
     const maxIn = Math.max(0, ...threats), sumIn = threats.reduce((a, b) => a + b, 0);
     // v0.23: inimigo buffado em luta dupla também leva Haze/Clear Smog/Topsy-Turvy (antes só em luta simples)
     try {
@@ -2246,6 +2261,32 @@
           if (bs) { log(`  T(dupla): ${me.name} usa ${bs.mv.name} (buff, situação segura).`); return { type: "move", slot: bs.i, target: -1 }; }
         }
       }
+    }
+    // v0.24.6 (log 15): fase 2 do chefe final é 2 nossos contra 1 E-Max Eternatus, e o bot nunca trocava em dupla.
+    // Se quem está em campo cai com um golpe e tem alguém no banco que aguenta 2+ golpes e bate quase igual,
+    // troca: o que estava em campo volta depois com a vida guardada. Máximo 3 trocas por tentativa.
+    if (best && finalP2 && enemies.length === 1) {
+      try {
+        const e = enemies[0];
+        const wv = SCENE.currentBattle?.waveIndex || 0, swKey = wv + ":" + (S.retry && S.retry.w === wv ? S.retry.n : 0);
+        ctx.p2SwN = ctx.p2SwN || {};
+        const myDmg = best.dmg || 0;
+        if (threats[0] >= me.hp && (ctx.p2SwN[swKey] || 0) < 3 && !recharging(me)) {
+          const party = SCENE.getPlayerParty();
+          let cand = null;
+          party.forEach((p, i) => {
+            if (i < 2 || !p || p.isFainted() || i === ctx.planned.swTo) return;
+            const v = bossLifeValue(p, e);
+            if (v.life >= 2 && v.d >= myDmg * 0.8 && (!cand || v.v > cand.v.v)) cand = { i, p, v };
+          });
+          if (cand) {
+            ctx.p2SwN[swKey] = (ctx.p2SwN[swKey] || 0) + 1;
+            ctx.planned.swTo = cand.i;
+            log(`  T(dupla): ${me.name} cairia com um golpe de ${e.name}; trocando por ${cand.p.name}, que aguenta ${cand.v.life.toFixed(1)} golpes.`);
+            return { type: "switch", target: cand.i };
+          }
+        }
+      } catch (err) { console.warn(err); }
     }
     if (!best) return null;
     if (best.e && best.target >= 0) ctx.planned[best.target] = (ctx.planned[best.target] || 0) + best.dmg;
@@ -2684,6 +2725,8 @@
             return 1000 + m * 10 + hpr(p);
           } catch {}
         }
+        // v0.24.6: dupla contra um inimigo só (fase 2 do chefe final): quem causa mais dano antes de cair
+        if (enemies.length === 1) { try { return 1000 + bossLifeValue(p, enemies[0]).v / 10; } catch {} }
         let sc = 0;
         try { sc = Math.max(0, ...p.getMoveset().map(pm => evalMove(p, pm.getMove(), enemies))); } catch {}
         return sc * (0.5 + 0.5 * hpr(p));
@@ -3039,7 +3082,8 @@
         } else if (!plan && sceneOK() && SCENE.currentBattle?.double) {
           let dp = null;
           try { const h = SCENE.ui.getHandler(); dp = doublesPlan(typeof h?.fieldIndex === "number" ? h.fieldIndex : 0); } catch (e) { console.warn(e); }
-          if (dp) { ctx.forceSlot = dp.slot; ctx.wantTarget = dp.target; }
+          if (dp && dp.type === "switch") { ctx.switchTarget = dp.target; await press("DOWN"); }   // "Pokémon"
+          else if (dp) { ctx.forceSlot = dp.slot; ctx.wantTarget = dp.target; }
         } else if (!plan) {
           let bp = null;
           try { bp = battlePlan(); } catch (e) { console.warn(e); }

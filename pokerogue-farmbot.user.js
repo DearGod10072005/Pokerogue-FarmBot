@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.24.8
+// @version      0.24.9
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -59,6 +59,7 @@
     variarTime: true,          // v0.22.6: cada run sorteia um time entre os de nota até 10% abaixo do melhor
     // Com "Habilitar Novas Tentativas" ligado no jogo: quantas vezes repetir a mesma onda quando o time cai (0 = nunca)
     tentativasPorOnda: 3,
+    tentativasChefeFinal: 10,   // v0.24.9: na onda 200 desistir joga a run inteira fora; tenta mais vezes
 
     // Aprender golpes novos? true = troca o golpe mais fraco do líder pelo novo.
     aprenderGolpes: true,
@@ -123,7 +124,7 @@
 
   // ---------------- estado persistente ----------------
   // v0.24.3 (Leo pediu): versão no painel. Lê do Tampermonkey; se não der, usa a escrita aqui (manter igual ao @version).
-  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.8"; })();
+  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.9"; })();
   const LS = "farmbot_v1_";
   const load = (k, d) => { try { const v = localStorage.getItem(LS + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
   const save = (k, v) => localStorage.setItem(LS + k, JSON.stringify(v));
@@ -1271,6 +1272,19 @@
     }
     return { dmg: dmg * acc, sc };
   }
+  // v0.24.9 (Leo, 24/12): o golpe mais forte do Eternatus (Eternabeam) deixa ele um turno parado recarregando.
+  // Se o golpe que mais machuca tem recarga, ele só bate a cada 2 turnos: n golpes pra cair = 2n-1 turnos.
+  function hasRecharge(mv) { try { return !!mv?.hasAttr && mv.hasAttr("RechargeAttr"); } catch { return false; } }
+  function threatRecharges(attacker, defender) {
+    let best = 0, rc = false;
+    for (const pm of attacker.getMoveset()) {
+      const mv = pm?.getMove(); if (!mv || mv.category === 2) continue;
+      const d = simDamage(defender, attacker, mv);
+      if (d !== null && d * (mv.accuracy > 0 ? mv.accuracy / 100 : 1) > best) { best = d * (mv.accuracy > 0 ? mv.accuracy / 100 : 1); rc = hasRecharge(mv); }
+    }
+    return rc;
+  }
+  const rechargeTurns = n => n >= 2 && n < 99 ? 2 * n - 1 : n;
   function threatOf(attacker, defender) {
     let best = 0;
     for (const pm of attacker.getMoveset()) {
@@ -1307,7 +1321,8 @@
     const th = threatOf(e, p);
     const kill = dmg > 0 ? Math.ceil(e.hp / dmg) : 99;
     const hp = entry ? Math.max(1, p.hp - hazardDamage(p)) : p.hp;   // entrando: leva Stealth Rock/Spikes
-    const die = th > 0 ? Math.ceil(hp / th) : 99;
+    let die = th > 0 ? Math.ceil(hp / th) : 99;
+    if (threatRecharges(e, p)) die = rechargeTurns(die);
     // quem age primeiro importa: inimigo com 1 PV mais rápido derruba um por um quem entra mais lento
     const fast = prioKo || outspeeds(p, e);
     const wins = fast ? kill <= die : kill < die;
@@ -1619,6 +1634,10 @@
     }
     const tKill = best.dmg > 0 ? Math.ceil(e.hp / best.dmg) : 99;
     let tDie = threat > 0 ? Math.ceil(me.hp / threat) : 99;
+    if (et.top && hasRecharge(et.top.mv) && et.top.p >= 0.6 && tDie >= 2) {   // v0.24.9: bate, recarrega, bate...
+      tDie = rechargeTurns(tDie);
+      if (ctx.rcLogged !== `${SCENE.currentBattle?.turn}:${e.id}`) { ctx.rcLogged = `${SCENE.currentBattle?.turn}:${e.id}`; log(`  ${e.name} recarrega depois de ${et.top.mv.name}: aguento ${tDie} turnos.`); }
+    }
     if (recharging(e)) tDie += 1;                                  // Hyper Beam/Eternabeam: o inimigo perde o próximo turno
     const ePh = eternaPhase(e);
     if (ePh && ctx.eternaLogged !== ePh) { ctx.eternaLogged = ePh; log(ePh === 1 ? "Chefe final, fase 1: sono/paralisia e buffs com segurança (os buffs continuam na fase 2)." : "Chefe final, fase 2 (Eternamax): bater forte e rápido, ele rouba itens a cada turno."); }
@@ -3091,17 +3110,19 @@
               return;
             }
             if (!S.retry || S.retry.w !== wv) S.retry = { w: wv, n: 0 };
-            if (S.retry.n < CONFIG.tentativasPorOnda) {
+            let fbW = false; try { fbW = !!SCENE.gameMode?.isBattleClassicFinalBoss?.(wv); } catch {}
+            const maxTry = fbW ? Math.max(CONFIG.tentativasPorOnda, CONFIG.tentativasChefeFinal || 0) : CONFIG.tentativasPorOnda;
+            if (S.retry.n < maxTry) {
               S.retry.n++;
               // turno em que o primeiro caiu nesta tentativa (ou na luta original) vira a referência da próxima
               S.retry.prevFaint = S.retry.cur || (S.lastFaint && S.lastFaint.w === wv ? S.lastFaint.t : 1); S.retry.cur = 0;
               S.retry.prevFaint2 = S.retry.cur2 || (S.lastFaint2 && S.lastFaint2.w === wv ? S.lastFaint2.t : 1); S.retry.cur2 = 0;
               persist();
-              log(`Time caiu na onda ${wv}; tentando a luta de novo (${S.retry.n}/${CONFIG.tentativasPorOnda}).`);
+              log(`Time caiu na onda ${wv}; tentando a luta de novo (${S.retry.n}/${maxTry}).`);
               ctx.retryAns = { w: wv, at: Date.now(), yes: true };
               await press("ACTION");                // Sim
             } else {
-              log(`Onda ${wv}: já tentei ${CONFIG.tentativasPorOnda} vezes; encerrando a run.`);
+              log(`Onda ${wv}: já tentei ${maxTry} vezes; encerrando a run.`);
               ctx.retryAns = { w: wv, at: Date.now(), yes: false };
               await press("DOWN"); await press("ACTION"); // Não
             }

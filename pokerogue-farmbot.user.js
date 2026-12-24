@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.24.7
+// @version      0.24.8
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -109,6 +109,7 @@
 
     // Qualquer tecla que VOCÊ apertar pausa o bot (para você poder jogar/mexer).
     pausarAoTeclar: true,
+    registrarJogadaManual: true,   // v0.24.8: com o bot pausado, anota no log o que você joga (golpes, trocas, itens, compras)
   };
   // =====================================================================
 
@@ -122,7 +123,7 @@
 
   // ---------------- estado persistente ----------------
   // v0.24.3 (Leo pediu): versão no painel. Lê do Tampermonkey; se não der, usa a escrita aqui (manter igual ao @version).
-  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.7"; })();
+  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.8"; })();
   const LS = "farmbot_v1_";
   const load = (k, d) => { try { const v = localStorage.getItem(LS + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
   const save = (k, v) => localStorage.setItem(LS + k, JSON.stringify(v));
@@ -447,6 +448,61 @@
   }
 
   const pkDesc = p => `${p.name} Nv.${p.level} ${p.hp}/${p.getMaxHp()}`;
+  // v0.24.8 (Leo, 24/12: quer comparar as jogadas dele com as do bot): com o bot pausado, olha o jogo a cada volta
+  // do loop e anota o que mudou: onda nova, golpes usados (nossos e do inimigo), quem entrou em campo,
+  // itens/recompensas novas, dinheiro gasto e capturas. Linhas começam com "[você]".
+  function watchManual() {
+    if (!CONFIG.registrarJogadaManual || !sceneOK()) return;
+    const b = SCENE.currentBattle; if (!b) return;
+    const M = ctx.man || (ctx.man = { hist: {} });
+    const wv = b.waveIndex || 0;
+    const party = SCENE.getPlayerParty();
+    const modsNow = {};
+    try { for (const m of (SCENE.modifiers || [])) { const k = String(m.type?.id || m.constructor?.name || "?") + (m.pokemonId ? "@" + m.pokemonId : ""); modsNow[k] = (modsNow[k] || 0) + (m.stackCount || 1); } } catch {}
+    const money = SCENE.money || 0;
+    const fieldIds = SCENE.getPlayerField().filter(Boolean).map(p => p.id);
+    if (!M.init) {
+      Object.assign(M, { init: true, wave: wv, mods: modsNow, money, field: fieldIds, size: party.length });
+      try { for (const mon of SCENE.getField()) if (mon?.getMoveHistory) M.hist[mon.id] = mon.getMoveHistory().length; } catch {}
+      return;
+    }
+    if (wv !== M.wave) {
+      M.wave = wv;
+      const kind = b.trainer ? `treinador ${b.trainer.config?.name || b.trainer.name || ""}` : (b.battleType === 3 ? "encontro misterioso" : "selvagem");
+      log(`[você] Onda ${wv} (${kind}${b.double ? ", dupla" : ""}) | Inimigos: ${SCENE.getEnemyParty().map(pkDesc).join(", ") || "-"} | Time: ${party.map(pkDesc).join(", ")} | ₽${money}`);
+    }
+    for (const id of fieldIds) if (!M.field.includes(id)) { const p = party.find(x => x.id === id); if (p) log(`[você] ${p.name} entrou em campo (${p.hp}/${p.getMaxHp()}).`); }
+    M.field = fieldIds;
+    // golpes: histórico de cada Pokémon em campo (zera quando troca)
+    const field = (() => { try { return SCENE.getField(); } catch { return []; } })();
+    const nameOf = (mon, id) => { try { const pm = mon.getMoveset().find(x => x?.moveId === id || x?.getMove()?.id === id); if (pm) return pm.getMove().name; } catch {} return `golpe #${id}`; };
+    const RES = { 2: " (falhou)", 3: " (errou)" };   // MoveResult: 0 PENDING, 1 SUCCESS, 2 FAIL, 3 MISS, 4 OTHER
+    for (const mon of field) {
+      if (!mon || !mon.getMoveHistory) continue;
+      let h = []; try { h = mon.getMoveHistory() || []; } catch {}
+      const key = mon.id, prev = M.hist[key];
+      if (prev !== undefined && h.length < prev) { M.hist[key] = h.length; continue; }   // trocou: histórico zerou
+      for (let i = prev || 0; i < h.length; i++) {
+        const tm = h[i]; if (!tm || tm.move === undefined || tm.move === 0) continue;
+        const tg = (tm.targets || []).map(t => field[t]?.name).filter(Boolean).join(" e ");
+        const mine = !!mon.isPlayer?.();
+        log(`[você] ${mine ? "" : "  inimigo "}${mon.name} usou ${nameOf(mon, tm.move)}${tg ? " em " + tg : ""}${RES[tm.result] || ""}${mine ? ` | vida ${mon.hp}/${mon.getMaxHp()}` : ""}`);
+      }
+      M.hist[key] = h.length;
+    }
+    { const on = new Set(field.filter(Boolean).map(m => String(m.id))); for (const k of Object.keys(M.hist)) if (!on.has(k)) delete M.hist[k]; }   // saiu de campo: volta do zero
+    // itens novos (recompensa escolhida, item segurado, transferência)
+    for (const k of Object.keys(modsNow)) {
+      const d = modsNow[k] - (M.mods[k] || 0);
+      if (d > 0) { const [id, pid] = k.split("@"); const who = pid ? party.find(p => String(p.id) === pid)?.name : ""; log(`[você] pegou ${id}${who ? " em " + who : ""}${d > 1 ? " x" + d : ""}.`); }
+    }
+    M.mods = modsNow;
+    if (money < M.money) log(`[você] gastou ₽${M.money - money} (sobrou ₽${money}).`);
+    M.money = money;
+    if (party.length > M.size) log(`[você] ${party[party.length - 1]?.name || "Pokémon"} entrou no time.`);
+    else if (party.length < M.size) log(`[você] time ficou com ${party.length} Pokémon.`);
+    M.size = party.length;
+  }
   function trackWave() {
     const gi = info();
     if (!gi || !ctx.inRun) return;
@@ -3388,7 +3444,9 @@
       if (S.day !== today()) { S.day = today(); S.activeMsToday = 0; persist(); }
       renderPanel();
       const idle = () => { ctx.activeTickAt = now; ctx.lastProgress = now; };
-      if (!S.running || ctx.busy) { idle(); continue; }
+      if (!S.running) { try { watchManual(); } catch (err) { console.warn(err); } idle(); continue; }
+      ctx.man = null;                                    // bot jogando: a próxima pausa começa do zero
+      if (ctx.busy) { idle(); continue; }
       if (document.hidden) { idle(); continue; }
 
       if (S.breakEndsAt) {

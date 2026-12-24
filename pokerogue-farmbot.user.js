@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.24.0
+// @version      0.24.1
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -2378,7 +2378,7 @@
         }
         if (AVOID_IDS.test(id) && !tmOk) sc -= 40;
         // foco em vencer: voucher não ajuda a run
-        if (CONFIG.focoEmVencer && /^VOUCHER|CANDY_JAR|SHINY_CHARM|CATCHING_CHARM/.test(id)) sc -= /^VOUCHER/.test(id) ? 45 : 15;
+        if (CONFIG.focoEmVencer && /^VOUCHER|CANDY_JAR|SHINY_CHARM|CATCHING_CHARM|SOOTHE_BELL/.test(id)) sc -= /^VOUCHER/.test(id) ? 45 : /SOOTHE_BELL/.test(id) ? 25 : 15;   // v0.24.1: Soothe Bell só dá amizade (log 13: pegou 7 vezes)
         // começo da run: XP vale ouro (log 9: Exp Share só na onda 42 → time 3 níveis abaixo no líder da 50)
         if (wave < 60 && /^(EXP_SHARE|EXP_CHARM|SUPER_EXP_CHARM|LUCKY_EGG|GOLDEN_EGG|RARE_CANDY|RARER_CANDY)$/.test(id)) sc += wave < 50 ? 25 : 15;
         // Rare Candy ignora o limite de nível: com o time travado no limite, é o único jeito de subir antes da luta

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.24.3
+// @version      0.24.4
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -122,7 +122,7 @@
 
   // ---------------- estado persistente ----------------
   // v0.24.3 (Leo pediu): versão no painel. Lê do Tampermonkey; se não der, usa a escrita aqui (manter igual ao @version).
-  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.3"; })();
+  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.4"; })();
   const LS = "farmbot_v1_";
   const load = (k, d) => { try { const v = localStorage.getItem(LS + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
   const save = (k, v) => localStorage.setItem(LS + k, JSON.stringify(v));
@@ -207,6 +207,14 @@
     let power = mv.power > 0 ? mv.power : 60;
     const t = MOVES[(mv.name || "").toLowerCase()];
     if (t) power = t[0]; // aplica penalidades (recarga, carregar turno, autodestruição...)
+    // v0.24.4 (Leo, 24/12: "tirou Hydro Pump de um Primal Kyogre pra pôr Water Spout"): o poder escrito de golpe
+    // situacional engana na hora de aprender. Water Spout/Eruption/Dragon Energy só têm 150 com a vida cheia
+    // (caem junto com a vida); Doom Desire acerta 2 turnos depois; Counter/Mirror Coat/Metal Burst dependem de apanhar.
+    // Na batalha o dano real continua vindo da simulação do jogo, que já usa a vida do momento.
+    const hasA = n => { try { return !!mv.hasAttr && mv.hasAttr(n); } catch { return false; } };
+    if (hasA("HpPowerAttr")) power *= 0.55;
+    if (hasA("DelayedAttackAttr")) power *= 0.4;
+    if (hasA("CounterDamageAttr")) power = Math.min(power, 25);
     const acc = mv.accuracy > 0 ? mv.accuracy : 100;
     let stab = 1;
     try { if (pokemon.getTypes().includes(mv.type)) stab = 1.5; } catch {}
@@ -264,9 +272,10 @@
     const cur = pokemon.getMoveset().map(pm => pm?.getMove()).filter(Boolean);
     const setValue = moves => movesetValue(pokemon, moves);
     let bestI = 4, bestV = setValue(cur);           // 4 = não aprender
+    const base = bestV;
     for (let i = 0; i < cur.length; i++) {
       const v = setValue(cur.map((m, j) => (j === i ? newMove : m)));
-      if (v > bestV + 0.5) { bestV = v; bestI = i; }
+      if (v > Math.max(bestV + 0.5, base * 1.03)) { bestV = v; bestI = i; }   // v0.24.4: só troca se melhorar 3%+ (evita trocar golpe bom por outro quase igual)
     }
     return bestI === 4 ? -1 : bestI;
   }

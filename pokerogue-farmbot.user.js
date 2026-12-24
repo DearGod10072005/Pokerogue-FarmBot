@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.24.4
+// @version      0.24.5
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -122,7 +122,7 @@
 
   // ---------------- estado persistente ----------------
   // v0.24.3 (Leo pediu): versão no painel. Lê do Tampermonkey; se não der, usa a escrita aqui (manter igual ao @version).
-  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.4"; })();
+  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.5"; })();
   const LS = "farmbot_v1_";
   const load = (k, d) => { try { const v = localStorage.getItem(LS + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
   const save = (k, v) => localStorage.setItem(LS + k, JSON.stringify(v));
@@ -381,12 +381,12 @@
       const parts = String(ctx.lastTeam || "").split(", ").filter(Boolean);
       const alive = parts.length && parts.some(x => !/ 0\/\d+$/.test(x));
       if (ctx.inRun && alive && ctx.lastWave >= 200) {
-        S.runs++; S.wins = (S.wins || 0) + 1; S.retry = null; S.lastFaint = null; persist();
+        S.runs++; S.wins = (S.wins || 0) + 1; S.retry = null; S.lastFaint = null; S.lastFaint2 = null; persist();
         log(`VITÓRIA! Run ganha na onda ${ctx.lastWave}. Vitórias: ${S.wins} de ${S.runs} runs. Time: ${ctx.lastTeam}`);
       }
       else if (ctx.inRun && alive) log(`Voltou pro título na onda ${ctx.lastWave} com o time de pé; não conto como derrota.`);
       else if (ctx.inRun) {
-        S.runs++; S.retry = null; S.lastFaint = null; persist();
+        S.runs++; S.retry = null; S.lastFaint = null; S.lastFaint2 = null; persist();
         log(`Run terminou na onda ${ctx.lastWave}. Runs: ${S.runs}. Último time: ${ctx.lastTeam || "?"} | Último inimigo: ${ctx.lastEnemy || "?"}`);
         try { deathSummary(); } catch (e) { console.warn(e); }
       }
@@ -2089,12 +2089,29 @@
     if (!R || R.w !== wv || !R.n || ctx.deviated) return false;
     return turn === Math.max(1, (R.prevFaint || 1) - (R.n - 1));
   }
+  // v0.24.5 (log 15, 24/12): no chefe final o primeiro desmaio é sempre na fase 1, então as 3 tentativas mudavam só a
+  // fase 1 e a fase 2 (dupla contra E-Max Eternatus) saía idêntica todas as vezes. Agora a fase 2 tem a própria
+  // referência: anota o turno (contado do começo da fase 2) em que o primeiro caiu e muda a jogada antes dele.
+  function finalP2DeviateNow() {
+    const b = SCENE.currentBattle, wv = b?.waveIndex || 0, turn = b?.turn || 0;
+    let fb = false; try { fb = !!SCENE.gameMode?.isBattleClassicFinalBoss?.(wv); } catch {}
+    if (!fb || !b?.double) return false;
+    const R = S.retry, n = R && R.w === wv ? R.n : 0;
+    const fainted = SCENE.getPlayerParty().filter(p => p.isFainted()).length;
+    const key = wv + ":" + n;
+    if (ctx.p2Key !== key) { ctx.p2Key = key; ctx.p2Start = turn; ctx.p2Base = fainted; ctx.p2Faint = 0; ctx.p2Dev = false; }
+    const rel = turn - ctx.p2Start + 1;
+    if (!ctx.p2Faint && fainted > ctx.p2Base) { ctx.p2Faint = Math.max(1, rel - 1); if (n) R.cur2 = ctx.p2Faint; else S.lastFaint2 = { w: wv, t: ctx.p2Faint }; persist(); }
+    if (!n || ctx.p2Dev) return false;
+    return rel === Math.max(1, (R.prevFaint2 || 1) - (n - 1));
+  }
   // Dupla: na nova tentativa, o primeiro Pokémon muda o alvo (ou o golpe) no turno escolhido
   function doublesPlan(fi) {
     const plan = doublesPlanCore(fi);
     try {
-      if (fi !== 0 || !retryDeviateNow()) return plan;
-      ctx.deviated = true;
+      const d1 = retryDeviateNow(), d2 = finalP2DeviateNow();
+      if (fi !== 0 || !(d1 || d2)) return plan;
+      ctx.deviated = true; if (d2) ctx.p2Dev = true;
       const R = S.retry, turn = SCENE.currentBattle?.turn || 0;
       const me = SCENE.getPlayerField()[0];
       const enemies = SCENE.getEnemyField().filter(x => x && !x.isFainted());
@@ -2961,6 +2978,7 @@
               S.retry.n++;
               // turno em que o primeiro caiu nesta tentativa (ou na luta original) vira a referência da próxima
               S.retry.prevFaint = S.retry.cur || (S.lastFaint && S.lastFaint.w === wv ? S.lastFaint.t : 1); S.retry.cur = 0;
+              S.retry.prevFaint2 = S.retry.cur2 || (S.lastFaint2 && S.lastFaint2.w === wv ? S.lastFaint2.t : 1); S.retry.cur2 = 0;
               persist();
               log(`Time caiu na onda ${wv}; tentando a luta de novo (${S.retry.n}/${CONFIG.tentativasPorOnda}).`);
               ctx.retryAns = { w: wv, at: Date.now(), yes: true };
@@ -3182,9 +3200,10 @@
             log("Golpe novo não melhora o conjunto; não vou aprender.");
             await press("ACTION"); // cursor começa no golpe novo (posição 5) = não aprender
           } else {
-            let nm = "";
+            let nm = "", nw = "";
             try { nm = SCENE.ui.getHandler().pokemon.getMoveset()[slot].getMove().name; } catch {}
-            log(`Aprendendo golpe novo no lugar de ${nm || "slot " + (slot + 1)}.`);
+            try { nw = SCENE.ui.getHandler().newMove?.name || ""; } catch {}
+            log(`Aprendendo ${nw || "golpe novo"} no lugar de ${nm || "slot " + (slot + 1)}.`);
             // o cursor começa no golpe novo (posição 5); Baixo volta pro 1º golpe
             await press("DOWN", slot + 1);
             await press("ACTION");

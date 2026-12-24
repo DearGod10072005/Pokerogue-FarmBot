@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.24.2
+// @version      0.24.3
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -121,6 +121,8 @@
   };
 
   // ---------------- estado persistente ----------------
+  // v0.24.3 (Leo pediu): versão no painel. Lê do Tampermonkey; se não der, usa a escrita aqui (manter igual ao @version).
+  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.3"; })();
   const LS = "farmbot_v1_";
   const load = (k, d) => { try { const v = localStorage.getItem(LS + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
   const save = (k, v) => localStorage.setItem(LS + k, JSON.stringify(v));
@@ -3380,7 +3382,7 @@
     panel = document.createElement("div");
     panel.style.cssText = "position:fixed;top:8px;right:8px;z-index:99999;background:rgba(20,20,30,.88);color:#eee;font:12px/1.4 monospace;padding:8px 10px;border-radius:8px;width:300px;user-select:none";
     panel.innerHTML = `
-      <div style="display:flex;justify-content:space-between;align-items:center;cursor:pointer" id="fb-h"><b>🔥 Farm Bot</b><span id="fb-min">[–]</span></div>
+      <div style="display:flex;justify-content:space-between;align-items:center;cursor:pointer" id="fb-h"><b>🔥 Farm Bot <span style="font-weight:normal;opacity:.75">v${BOT_VERSION}</span></b><span id="fb-min">[–]</span></div>
       <div id="fb-body">
         <div id="fb-stats"></div>
         <div style="margin:6px 0;display:flex;gap:4px;flex-wrap:wrap">
@@ -3470,7 +3472,7 @@
   function init() {
     if (!document.getElementById("touchControls")) { setTimeout(init, 1000); return; }
     buildPanel();
-    log(S.running ? "Página carregada, continuando o farm." : "Bot carregado. Aperte Iniciar ou F8.");
+    log((S.running ? "Página carregada, continuando o farm." : "Bot carregado. Aperte Iniciar ou F8.") + ` (v${BOT_VERSION})`);
     if (S.running) { if (!S.sessionEndsAt) scheduleSession(); checkSettings(); }
     loop();
   }

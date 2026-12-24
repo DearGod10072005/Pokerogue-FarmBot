@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.24.6
+// @version      0.24.7
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -122,7 +122,7 @@
 
   // ---------------- estado persistente ----------------
   // v0.24.3 (Leo pediu): versão no painel. Lê do Tampermonkey; se não der, usa a escrita aqui (manter igual ao @version).
-  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.6"; })();
+  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.7"; })();
   const LS = "farmbot_v1_";
   const load = (k, d) => { try { const v = localStorage.getItem(LS + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
   const save = (k, v) => localStorage.setItem(LS + k, JSON.stringify(v));
@@ -2403,6 +2403,15 @@
     }
     return best;
   }
+  const freeHealNext = w => CONFIG.modoDeJogo === "classico" && w > 0 && w % 10 === 0 && w < 200;
+  // preço do Revive na loja desta onda (a loja aparece junto com as recompensas); sem loja, estima pela onda
+  function shopReviveCost() {
+    try {
+      const h = SCENE.ui.getHandler();
+      for (const row of (h?.shopOptionsRows || [])) for (const o of row) if (typeId(o.modifierTypeOption?.type) === "REVIVE") return o.modifierTypeOption.cost || 0;
+    } catch {}
+    return Math.max(500, (SCENE.currentBattle?.waveIndex || 0) * 20);
+  }
   function shopOrder() {
     try {
       const h = SCENE.ui.getHandler();
@@ -2425,6 +2434,11 @@
           if (!use) sc -= 40;
         }
         const nextKey = isKeyWave(wave + 1);
+        // v0.24.7 (código do jogo, select-biome-phase): depois de toda onda terminada em 0 o time inteiro é curado de graça,
+        // desmaiados inclusive. Cura/revive escolhido nessa recompensa é desperdício.
+        if (freeHealNext(wave) && (/REVIVE|SACRED_ASH/.test(id) || POTION_SPEC[id] || HEAL_IDS.test(id))) { sc -= 60; return { i, sc, id, type: t }; }
+        // v0.24.7 (log 16: chegou nas lutas 114/115 com ₽1,8-2 mil e 4-5 desmaiados): sem dinheiro pra 3 revives, ouro vale mais
+        if (/^(NUGGET|BIG_NUGGET|RELIC_GOLD)$/.test(id) && (SCENE.money || 0) < shopReviveCost() * 3) sc += id === "NUGGET" ? 20 : id === "BIG_NUGGET" ? 30 : 40;
         // v0.22.4: Revive é usado na hora, não fica guardado; sem ninguém desmaiado não serve pra nada
         if (/REVIVE|SACRED_ASH/.test(id)) sc += fainted ? 50 : -60;
         else if (POTION_SPEC[id]) {
@@ -2521,12 +2535,16 @@
     const afford = (x, keep = 0) => x.cost > 0 && money - x.cost >= keep;
     const find = (ids, keep = 0) => { for (const id of ids) { const x = items.find(i => i.id === id && afford(i, keep)); if (x) return x; } return null; };
     // v0.21: luta fixa a 1-2 ondas: chega curado e com todo mundo de pé
-    const nextKey = isKeyWave(wave + 1) || (wave >= 100 && KEY_WAVES.has(wave + 2));
-    const fainted = party.some(p => p.isFainted());
+    // v0.24.7 (log 16: gastou ₽2,9 mil em Hyper Potion antes do chefe selvagem da 110 e chegou sem dinheiro na 114/115):
+    // gastar tudo em cura só antes das lutas fixas; onda terminada em 0 é chefe selvagem e depois dela o time é curado de graça
+    const nextKey = KEY_WAVES.has(wave + 1) || (wave >= 100 && KEY_WAVES.has(wave + 2));
+    const healFree = freeHealNext(wave);
+    if (healFree && ctx.healFreeLogged !== wave) { ctx.healFreeLogged = wave; log(`Onda ${wave} terminou: o time é curado de graça na próxima; não compro cura nem revive.`); }
+    const fainted = !healFree && party.some(p => p.isFainted());
     // muito dinheiro sobrando (log 13/12: chegou na onda 195 com ₽75 mil parado): cura mais cedo e faz mais reroll
     const rich = money > Math.max(reviveCost, 500) * 10;
-    const hurt = party.some(p => !p.isFainted() && p.hp < p.getMaxHp() * (nextKey || rich ? 0.8 : 0.5));
-    const statused = party.some(p => !p.isFainted() && p.status?.effect);
+    const hurt = !healFree && party.some(p => !p.isFainted() && p.hp < p.getMaxHp() * (nextKey || rich ? 0.8 : 0.5));
+    const statused = !healFree && party.some(p => !p.isFainted() && p.status?.effect);
     let buy = null, why = "";
     if (ctx.shopBuys < 4) {
       // Revive comum (metade da vida) custa bem menos; Max Revive só antes de luta importante ou com dinheiro sobrando

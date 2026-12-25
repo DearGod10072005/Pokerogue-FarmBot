@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.24.13
+// @version      0.24.14
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -75,6 +75,9 @@
     capturarNovos: true,             // joga Poké Bola em Pokémon selvagem que você ainda não tem
     ordemDasPokebolas: [2, 1, 0, 3], // ordem de preferência: 0=Poké 1=Great 2=Ultra 3=Rogue 4=Master
     maxBolasPorOnda: 6,
+    // v0.24.14 (Leo, 25/12): entre as runs gasta os vouchers na máquina de ovos. Lendário do dia primeiro; se já temos
+    // esse lendário, usa a máquina de shiny. A máquina de golpes nunca é usada.
+    gastarVouchers: true,
     taxaRara: 25,                    // taxa de captura <= isso (ou lendário/mítico) = raro: joga todas as bolas, nunca derrota antes
     masterBallEmLendario: true,
     redistribuirItens: true,
@@ -124,7 +127,7 @@
 
   // ---------------- estado persistente ----------------
   // v0.24.3 (Leo pediu): versão no painel. Lê do Tampermonkey; se não der, usa a escrita aqui (manter igual ao @version).
-  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.13"; })();
+  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.14"; })();
   const LS = "farmbot_v1_";
   const load = (k, d) => { try { const v = localStorage.getItem(LS + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
   const save = (k, v) => localStorage.setItem(LS + k, JSON.stringify(v));
@@ -772,6 +775,61 @@
     if (chosen.length) h.starterMoveset = chosen.slice(0, 4);
     if (eggUsed) notes.push(`${eggUsed} golpe(s) de ovo`);
     return notes.join(", ");
+  }
+  // ---------------- v0.24.14: máquina de ovos (código do jogo: egg-gacha-ui-handler.ts) ----------------
+  // Máquinas (GachaType): 0 golpes, 1 lendário, 2 shiny. Vouchers (VoucherType): 0 comum, 1 Plus, 2 Premium, 3 Dourado.
+  // Opções do menu: 0 = 1 comum → 1 ovo, 1 = 10 comuns → 10 ovos, 2 = 1 Plus → 5, 3 = 1 Premium → 10, 4 = 1 Dourado → 25.
+  // Limite: no máximo 99 ovos guardados (gameData.eggs); se não cabe, o jogo recusa ("tooManyEggs").
+  const EGG_MAX = 99;
+  const GACHA_OPTS = [{ c: 4, v: 3, n: 1, eggs: 25, nm: "Dourado" }, { c: 3, v: 2, n: 1, eggs: 10, nm: "Premium" }, { c: 2, v: 1, n: 1, eggs: 5, nm: "Plus" }, { c: 1, v: 0, n: 10, eggs: 10, nm: "comum x10" }, { c: 0, v: 0, n: 1, eggs: 1, nm: "comum" }];
+  async function spendVouchers() {
+    if (!CONFIG.gastarVouchers || !sceneOK()) return;
+    const gd = SCENE.gameData, vc = gd?.voucherCounts;
+    if (!vc) return;
+    const total = [0, 1, 2, 3].reduce((a, k) => a + (vc[k] || 0), 0);
+    if (!total) return;
+    const room = () => EGG_MAX - (gd.eggs?.length || 0);
+    if (room() <= 0) { log(`Vouchers guardados (${vc[0] || 0} comum, ${vc[1] || 0} Plus, ${vc[2] || 0} Premium, ${vc[3] || 0} Dourado): a incubadora está cheia (${EGG_MAX} ovos).`); return; }
+    const pick = () => GACHA_OPTS.find(o => (vc[o.v] || 0) >= o.n && room() >= o.eggs);
+    if (!pick()) { log(`Vouchers guardados: só cabem ${room()} ovos e nenhum voucher cabe nesse espaço.`); return; }
+    ctx.busy = true;
+    try {
+      SCENE.ui.setOverlayMode(28);                                   // UiMode.EGG_GACHA
+      await sleep(1500);
+      const h = SCENE.ui.getHandler();
+      if (!h || typeof h.setGachaCursor !== "function") { log("Não consegui abrir a máquina de ovos."); return; }
+      // lendário do dia: o ícone da máquina usa o id da espécie como nome do quadro
+      let legId = 0, have = false;
+      try { legId = parseInt(String(h.gachaInfoContainers[1].getAt(1).frame?.name || ""), 10) || 0; } catch {}
+      try { have = !!legId && BigInt(gd.dexData?.[legId]?.caughtAttr || 0) > 0n; } catch {}
+      const legName = legId ? `espécie nº ${legId}` : "?";
+      const machine = legId && !have ? 1 : 2;
+      log(machine === 1 ? `Máquina de ovos: lendário do dia (${legName}) ainda não temos; usando a máquina de lendário.` : `Máquina de ovos: ${legId ? `já temos o lendário do dia (${legName})` : "não achei o lendário do dia"}; usando a máquina de shiny.`);
+      h.setGachaCursor(machine); await sleep(500);
+      let eggs = 0, guard = 0;
+      while (guard++ < 40 && S.running) {
+        const o = pick(); if (!o) break;
+        const before = vc[o.v] || 0;
+        h.setCursor(o.c); await sleep(300);
+        h.processInput(5);                                           // Button.ACTION
+        await sleep(400);
+        if ((vc[o.v] || 0) >= before) { log(`A máquina recusou o voucher ${o.nm}; parando.`); break; }
+        eggs += o.eggs;
+        // animação: ACTION acelera; no resumo, ACTION fecha
+        const t0 = Date.now();
+        while (Date.now() - t0 < 40000) {
+          if (h.transitioning) h.processInput(5);
+          else if (h.eggGachaSummaryContainer?.visible) { if (h.summaryFinished) h.processInput(5); }
+          else break;
+          await sleep(500);
+        }
+        await sleep(600);
+      }
+      log(`Máquina de ovos: ${eggs} ovo(s) novo(s). Sobrou: ${vc[0] || 0} comum, ${vc[1] || 0} Plus, ${vc[2] || 0} Premium, ${vc[3] || 0} Dourado. Ovos guardados: ${gd.eggs?.length || 0}/${EGG_MAX}.`);
+      h.processInput(6);                                             // Button.CANCEL: volta pra tela anterior
+      await sleep(800);
+    } catch (err) { console.warn(err); log("Erro na máquina de ovos; seguindo."); }
+    finally { ctx.busy = false; }
   }
   async function autoBuildTeam() {
     ctx.busy = true;
@@ -3133,6 +3191,12 @@
         // a tela some e volta rapidinho quando a run começa; espera para ter certeza
         await sleep(1500);
         if (getMode() !== "STARTER_SELECT") return;
+        if (CONFIG.gastarVouchers && ctx.gachaVisit !== S.runs) {    // v0.24.14: uma vez por run, antes de montar o time
+          ctx.gachaVisit = S.runs;
+          await spendVouchers();
+          await waitMode("STARTER_SELECT", 8000);
+          return;
+        }
         if (ctx.starterTries >= 2) {
           stopBot("Não consegui montar o time. Grave o time de novo (botão 'Gravar time').");
           return;

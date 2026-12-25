@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.24.12
+// @version      0.24.13
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -124,7 +124,7 @@
 
   // ---------------- estado persistente ----------------
   // v0.24.3 (Leo pediu): versão no painel. Lê do Tampermonkey; se não der, usa a escrita aqui (manter igual ao @version).
-  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.12"; })();
+  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.13"; })();
   const LS = "farmbot_v1_";
   const load = (k, d) => { try { const v = localStorage.getItem(LS + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
   const save = (k, v) => localStorage.setItem(LS + k, JSON.stringify(v));
@@ -1238,7 +1238,7 @@
   function threatMove(attacker, defender) {
     let best = null;
     for (const pm of attacker.getMoveset()) {
-      const mv = pm?.getMove(); if (!mv || mv.category === 2) continue;
+      const mv = pm?.getMove(); if (!mv || mv.category === 2 || moveFails(attacker, defender, mv)) continue;
       const d = (simDamage(defender, attacker, mv) || 0) * (mv.accuracy > 0 ? mv.accuracy / 100 : 1);
       const ko = d >= defender.hp, pr = prioOf(attacker, mv);
       const key = (ko ? 1e6 : 0) + (ko ? pr * 1e4 : 0) + d;
@@ -1302,10 +1302,18 @@
     return rc;
   }
   const rechargeTurns = n => n >= 2 && n < 99 ? 2 * n - 1 : n;
+  // v0.24.13 (log 21: Mega Golisopod "deve usar First Impression" em turnos em que esse golpe falha): a IA do jogo dá -20
+  // pro golpe que vai falhar (applyConditions: First Impression/Fake Out fora do 1º turno etc.), menos Sucker Punch,
+  // Upper Hand e Thunderclap. Aqui esse golpe não conta como ameaça.
+  const AI_KEEP = new Set([389, 940, 949]);
+  function moveFails(user, tgt, mv) {
+    if (!mv || AI_KEEP.has(mv.id) || typeof mv.applyConditions !== "function") return false;
+    try { return !mv.applyConditions(user, tgt, -1, true); } catch { return false; }
+  }
   function threatOf(attacker, defender) {
     let best = 0;
     for (const pm of attacker.getMoveset()) {
-      const mv = pm?.getMove(); if (!mv || mv.category === 2) continue;
+      const mv = pm?.getMove(); if (!mv || mv.category === 2 || moveFails(attacker, defender, mv)) continue;
       const d = simDamage(defender, attacker, mv);
       if (d !== null) best = Math.max(best, d * (mv.accuracy > 0 ? mv.accuracy / 100 : 1));
     }
@@ -1649,6 +1657,13 @@
       if (recharging(e)) log(`  ${e.name} está recarregando (Eternabeam/Hyper Beam): não age neste turno.`);
       else try { log(`  ${e.name} deve usar ${et.top.mv.name} (~${Math.round(et.top.p * 100)}%)${et.pKo > 0 ? `; chance de me derrubar ${Math.round(et.pKo * 100)}%` : ""}.`); } catch {}
     }
+    // v0.24.13: inimigo no 1º turno em campo com First Impression/Fake Out que me derruba: Protect gasta o golpe dele
+    // (no turno seguinte esse golpe falha). Comum em quem sai e volta sozinho (Golisopod com Emergency Exit).
+    if (et.top && [660, 252].includes(et.top.mv?.id) && et.pKo >= 0.5 && firstTurnOf(e)) {
+      const pr = usable.find(x => PROTECT_IDS.has(x.mv?.id));
+      const wvT = `${SCENE.currentBattle?.waveIndex}:${SCENE.currentBattle?.turn}`;
+      if (pr && ctx.protFI !== wvT && !recharging(me)) { ctx.protFI = wvT; return { type: "move", slot: pr.i, why: `${e.name} acabou de entrar e ia derrubar ${me.name} com ${et.top.mv.name}; ${pr.mv.name} faz o golpe dele falhar.` }; }
+    }
     const tKill = best.dmg > 0 ? Math.ceil(e.hp / best.dmg) : 99;
     let tDie = threat > 0 ? Math.ceil(me.hp / threat) : 99;
     if (et.top && hasRecharge(et.top.mv) && et.top.p >= 0.6 && tDie >= 2) {   // v0.24.9: bate, recarrega, bate...
@@ -1777,7 +1792,9 @@
     try { pool = e.getMoveset().filter(pm => { try { return pm && pm.isUsable(e, false, true)[0]; } catch { return !!pm; } }); } catch { return []; }
     let cand = pool.map(pm => ({ mv: pm.getMove() })).filter(c => c.mv);
     if (!cand.length) return [];
-    for (const c of cand) c.d = c.mv.category === 2 ? 0 : (simDamage(tgt, e, c.mv, 1) || 0) * (c.mv.accuracy > 0 ? 1 : 1);
+    for (const c of cand) { c.fail = moveFails(e, tgt, c.mv); c.d = c.mv.category === 2 || c.fail ? 0 : (simDamage(tgt, e, c.mv, 1) || 0); }
+    if (cand.length === 1) return [{ ...cand[0], p: 1, ko: cand[0].d >= tgt.hp }];
+    if (cand.some(c => !c.fail)) cand = cand.filter(c => !c.fail);   // golpe que falha tem nota -20: a IA não chega nele
     if (cand.length === 1) return [{ ...cand[0], p: 1, ko: cand[0].d >= tgt.hp }];
     const ko = cand.filter(c => c.mv.category !== 2 && c.d >= tgt.hp);
     if (ko.length) cand = ko;
@@ -1785,6 +1802,7 @@
       let sc = 0;
       try { sc = c.mv.getUserBenefitScore(e, tgt, c.mv) + c.mv.getTargetBenefitScore(e, tgt, c.mv); } catch { sc = c.d; }
       if (!Number.isFinite(sc)) sc = 0;
+      if (c.fail) { c.s = -20; continue; }
       if (c.mv.category !== 2) {
         let eff = 1;
         try { eff = tgt.getMoveEffectiveness(e, c.mv, !tgt.waveData?.abilityRevealed, undefined, undefined, true); } catch {}
@@ -1953,7 +1971,8 @@
 
   // ---------------- v0.17: golpes por id (o nome vem traduzido; o id não muda) ----------------
   const MV = { FAKE_OUT: 252, STEALTH_ROCK: 446, SPIKES: 191, TOXIC_SPIKES: 390, STICKY_WEB: 564 };
-  const PROTECT_IDS = new Set([182, 197, 596, 588, 661, 884, 940, 792]);          // Protect, Detect, Spiky Shield, King's Shield...
+  // v0.24.13: 884/940 estavam errados (940 é Thunderclap, um ataque); Silk Trap é 883 e Burning Bulwark 939 (enum MoveId)
+  const PROTECT_IDS = new Set([182, 197, 596, 588, 661, 883, 939, 792]);          // Protect, Detect, Spiky Shield, King's Shield...
   const HAZARD_MOVES = { 446: "STEALTH_ROCK", 191: "SPIKES", 390: "TOXIC_SPIKES", 564: "STICKY_WEB" };
   const HAZARD_MAX = { STEALTH_ROCK: 1, SPIKES: 3, TOXIC_SPIKES: 2, STICKY_WEB: 1 };
   const HAZARD_CLEAR = new Set([229, 432, 898, 914]);                              // Rapid Spin, Defog, Mortal Spin, Tidy Up
@@ -2357,6 +2376,18 @@
     // v0.24.6 (log 15): fase 2 do chefe final é 2 nossos contra 1 E-Max Eternatus, e o bot nunca trocava em dupla.
     // Se quem está em campo cai com um golpe e tem alguém no banco que aguenta 2+ golpes e bate quase igual,
     // troca: o que estava em campo volta depois com a vida guardada. Máximo 3 trocas por tentativa.
+    // v0.24.13 (pesquisa: guias da comunidade pro Eternamax): Leech Seed tira 1/8 da vida por turno e cura o parceiro;
+    // contra 1.300+ de vida é dano garantido. Toxic não pega (Eternatus é Veneno). Só se não cair neste turno.
+    if (best && finalP2 && enemies.length === 1 && threats[0] < me.hp) {
+      const e = enemies[0];
+      const seed = usable.find(x => x.mv && x.mv.category === 2 && (STATUS_MOVES.seed || []).includes(mvName(x.mv)));
+      let seeded = false; try { seeded = !!(e.getTag && e.getTag("SEEDED")); } catch {}
+      if (seed && !seeded && !isType(e, T.GRASS) && !ctx.planned.seed) {
+        ctx.planned.seed = true;
+        log(`  T(dupla): ${me.name} usa ${seed.mv.name} em ${e.name} (1/8 da vida por turno).`);
+        return { type: "move", slot: seed.i, target: e.getBattlerIndex?.() ?? -1 };
+      }
+    }
     if (best && finalP2 && enemies.length === 1) {
       try {
         const e = enemies[0];

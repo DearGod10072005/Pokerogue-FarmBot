@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.24.10
+// @version      0.24.11
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -124,7 +124,7 @@
 
   // ---------------- estado persistente ----------------
   // v0.24.3 (Leo pediu): versão no painel. Lê do Tampermonkey; se não der, usa a escrita aqui (manter igual ao @version).
-  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.10"; })();
+  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.11"; })();
   const LS = "farmbot_v1_";
   const load = (k, d) => { try { const v = localStorage.getItem(LS + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
   const save = (k, v) => localStorage.setItem(LS + k, JSON.stringify(v));
@@ -377,8 +377,10 @@
     ctx.sameModeActs = 0;
     ctx.lastProgress = Date.now();
     if (!["OPTION_SELECT", "CONFIRM", "MESSAGE"].includes(to)) ctx.lastMainMode = to;
-    if (to === "COMMAND") ctx.inRun = true;
-    if (to === "TITLE") {
+    if (to === "COMMAND") { ctx.inRun = true; ctx.starterTries = 0; }
+    // v0.24.11 (log 18): depois de recusar a nova tentativa o jogo às vezes vai direto pra escolha de iniciais sem
+    // passar pelo título; aí a run não era contada e a 2ª montagem de time parava o bot ("Não consegui montar o time")
+    if (to === "TITLE" || (to === "STARTER_SELECT" && ctx.inRun)) {
       // v0.22.5 (log 15/12): voltar pro título com o time vivo (ex.: tecla na onda 1) não é derrota; não entra no histórico
       const parts = String(ctx.lastTeam || "").split(", ").filter(Boolean);
       const alive = parts.length && parts.some(x => !/ 0\/\d+$/.test(x));
@@ -1103,10 +1105,10 @@
   // Time cheio após captura: solta o membro mais fraco se o capturado for claramente melhor (nunca o alvo).
   const statSum = p => { try { return (p.stats || []).reduce((a, b) => a + b, 0) || p.getSpeciesForm().baseTotal; } catch { return 0; } };
   // Nota do time: força + cobertura ofensiva (tipos que o time acerta super efetivo) + defesa (evita 3+ fracos ao mesmo tipo)
-  function teamScore(team) {
+  function teamScore(team, normLv = 0) {
     let pow = 0; const atkTypes = new Set();
     for (const p of team) {
-      pow += statSum(p);
+      pow += normLv ? statSum(p) * normLv / Math.max(1, p.level || normLv) : statSum(p);   // v0.24.11: mesma régua de nível
       try { for (const pm of p.getMoveset()) { const mv = pm?.getMove(); if (mv && mv.category !== 2 && mv.power > 0) atkTypes.add(mv.type); } } catch {}
     }
     let cov = 0;
@@ -1136,12 +1138,18 @@
       return r >= 0 ? { ok: true, why: `substitui ${party[r].name}` } : { ok: false, why: "time cheio e nenhuma troca melhora o time" };
     }
     if (owned && (!CONFIG.completarTime || wave < CONFIG.timeEnxutoAteOnda)) return { ok: false, why: "já temos e o time ainda está na fase enxuta" };
-    const avg = alive.reduce((a, p) => a + statSum(p), 0) / alive.length;
+    // v0.24.11 (log 18: duas runs inteiras com 2-3 Pokémon, recusou 66 capturas por "fraco"): o selvagem vem 8-10
+    // níveis abaixo, então comparar os status atuais sempre perdia. Agora compara como se estivessem no mesmo nível.
+    const lv = Math.round(alive.reduce((a, p) => a + (p.level || 1), 0) / alive.length);
+    const norm = p => statSum(p) * lv / Math.max(1, p.level || lv);
+    const avg = alive.reduce((a, p) => a + norm(p), 0) / alive.length;
     const early = wave < CONFIG.timeEnxutoAteOnda;
-    if (statSum(e) < avg * (early ? 0.95 : 0.85)) return { ok: false, why: `fraco (${statSum(e)} x média ${Math.round(avg)})` };
-    const per = t => teamScore(t) / t.length;
+    const small = !early && party.length < 4;      // depois da fase enxuta, time pequeno demais não aguenta as lutas fixas
+    const minF = early ? 0.95 : small ? 0.7 : 0.85;
+    if (norm(e) < avg * minF) return { ok: false, why: `fraco (${Math.round(norm(e))} x média ${Math.round(avg)} no mesmo nível)` };
+    const per = t => teamScore(t, lv) / t.length;
     const before = per(alive), after = per(alive.concat([e]));
-    const need = early ? 1.0 : 0.9;
+    const need = early ? 1.0 : small ? 0.75 : 0.9;
     if (after < before * need) return { ok: false, why: `não melhora o time (nota média ${Math.round(after)} x ${Math.round(before)})` };
     return { ok: true, why: `nota média ${Math.round(before)} → ${Math.round(after)}` };
   }
@@ -3085,7 +3093,7 @@
         // a tela some e volta rapidinho quando a run começa; espera para ter certeza
         await sleep(1500);
         if (getMode() !== "STARTER_SELECT") return;
-        if (ctx.starterTries >= 1) {
+        if (ctx.starterTries >= 2) {
           stopBot("Não consegui montar o time. Grave o time de novo (botão 'Gravar time').");
           return;
         }

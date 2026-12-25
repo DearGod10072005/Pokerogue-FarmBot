@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.24.11
+// @version      0.24.12
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -124,7 +124,7 @@
 
   // ---------------- estado persistente ----------------
   // v0.24.3 (Leo pediu): versão no painel. Lê do Tampermonkey; se não der, usa a escrita aqui (manter igual ao @version).
-  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.11"; })();
+  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.12"; })();
   const LS = "farmbot_v1_";
   const load = (k, d) => { try { const v = localStorage.getItem(LS + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
   const save = (k, v) => localStorage.setItem(LS + k, JSON.stringify(v));
@@ -1061,6 +1061,13 @@
           if (!ctx.hopelessLogged) { ctx.hopelessLogged = true; log(`${e.name}: chance de captura muito baixa (~${Math.round(pMax * 100)}%) e está derrubando o time; vou lutar.`); }
           return null;
         } }
+      // v0.24.12 (log 19, ondas 42-47: 5 bolas de ~21% num Cramorant, Fezandipiti caiu, gastou tudo em revive e a run
+      // morreu na 47): quem não é raro só é capturado com chance máxima de 20%+ e com quem está em campo acima da metade da vida; no máximo 3 bolas por onda
+      if (!rare && (pMax < 0.2 || (me && me.hp < me.getMaxHp() * 0.5))) {
+        if (!ctx.hopelessLogged) { ctx.hopelessLogged = true; log(pMax < 0.2 ? `${e.name}: chance máxima de captura baixa (~${Math.round(pMax * 100)}%) e não é raro; vou lutar.` : `${e.name}: não é raro e ${me.name} está com menos da metade da vida; vou lutar em vez de capturar.`); }
+        return null;
+      }
+      if (!rare && ctx.ballsThisWave >= 3) return null;
       if (p >= goal || hpRatio <= 0.1) return throwBall("meta");
       if (rare && !ctx.rareLogged) { ctx.rareLogged = true; log(`${e.name}${newShiny ? " (SHINY)" : ""} é raro: não vou derrotar antes de gastar as bolas.`); }
 
@@ -1140,14 +1147,16 @@
     if (owned && (!CONFIG.completarTime || wave < CONFIG.timeEnxutoAteOnda)) return { ok: false, why: "já temos e o time ainda está na fase enxuta" };
     // v0.24.11 (log 18: duas runs inteiras com 2-3 Pokémon, recusou 66 capturas por "fraco"): o selvagem vem 8-10
     // níveis abaixo, então comparar os status atuais sempre perdia. Agora compara como se estivessem no mesmo nível.
-    const lv = Math.round(alive.reduce((a, p) => a + (p.level || 1), 0) / alive.length);
-    const norm = p => statSum(p) * lv / Math.max(1, p.level || lv);
-    const avg = alive.reduce((a, p) => a + norm(p), 0) / alive.length;
     const early = wave < CONFIG.timeEnxutoAteOnda;
+    // v0.24.12 (log 19: a run seguinte já tinha 6 Pokémon na onda 45, todos atrasados): na fase enxuta volta a
+    // comparar os status atuais (é o que segura o time pequeno); a régua de mesmo nível só vale depois dela
+    const lv = Math.round(alive.reduce((a, p) => a + (p.level || 1), 0) / alive.length);
+    const norm = p => early ? statSum(p) : statSum(p) * lv / Math.max(1, p.level || lv);
+    const avg = alive.reduce((a, p) => a + norm(p), 0) / alive.length;
     const small = !early && party.length < 4;      // depois da fase enxuta, time pequeno demais não aguenta as lutas fixas
     const minF = early ? 0.95 : small ? 0.7 : 0.85;
     if (norm(e) < avg * minF) return { ok: false, why: `fraco (${Math.round(norm(e))} x média ${Math.round(avg)} no mesmo nível)` };
-    const per = t => teamScore(t, lv) / t.length;
+    const per = t => teamScore(t, early ? 0 : lv) / t.length;
     const before = per(alive), after = per(alive.concat([e]));
     const need = early ? 1.0 : small ? 0.75 : 0.9;
     if (after < before * need) return { ok: false, why: `não melhora o time (nota média ${Math.round(after)} x ${Math.round(before)})` };

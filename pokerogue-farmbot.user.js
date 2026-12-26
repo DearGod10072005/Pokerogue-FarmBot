@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.24.16
+// @version      0.24.17
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -85,6 +85,7 @@
     capturarShiny: true,             // shiny (ou variante de cor) que ainda não temos conta como raro
     montarTimeBalanceado: true,      // troca membros do time pensando em cobertura de tipos e fraquezas, não só força
     pesoSorte: 0.1,                  // quanto cada ponto de sorte (shiny) pesa ao decidir o time (0 = ignora a sorte)
+    investirEmCaros: 0.15,           // v0.24.17 (Leo): bônus pra levar inicial caro que ainda pode baixar de custo (doces pro futuro)
     sorteNoTimeInicial: 14,          // v0.24.16 (Leo): pontos de nota por ponto de sorte ao montar o time inicial (shiny 1/2/3 = sorte 1/2/3)
     usarTera: true,                  // terastaliza quando compensa (precisa do Tera Orb; 1 por bioma)
     escolherBioma: true,             // com o Mapa: escolhe o bioma mais fácil pro time (e com mais Pokémon novos)
@@ -128,7 +129,7 @@
 
   // ---------------- estado persistente ----------------
   // v0.24.3 (Leo pediu): versão no painel. Lê do Tampermonkey; se não der, usa a escrita aqui (manter igual ao @version).
-  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.16"; })();
+  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.17"; })();
   const LS = "farmbot_v1_";
   const load = (k, d) => { try { const v = localStorage.getItem(LS + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
   const save = (k, v) => localStorage.setItem(LS + k, JSON.stringify(v));
@@ -619,7 +620,9 @@
   async function spendCandies(h, firstIds) {
     const gd = SCENE.gameData;
     const owned = (h.filteredStarterIds || []).filter(id => gd.dexData[id]?.caughtAttr && gd.starterData[id]);
-    const order = [...new Set(firstIds.concat(owned))];
+    // v0.24.17: depois do time, os caros e fortes primeiro (redução de custo abre espaço pra eles nas próximas runs)
+    const pw = id => { const t = STARTER_EVO[id]; return t ? t[0] + baseCost(id) * 20 : 0; };
+    const order = [...new Set(firstIds.concat(owned.slice().sort((a, b) => pw(b) - pw(a))))];
     let ops = 0;
     for (const id of order) {
       if (ops >= 40 || !S.running) break;
@@ -630,8 +633,9 @@
         const vr = sd.valueReduction || 0;
         // o menu de doces lista: [passiva, se travada] [redução, se < 2] ovo, cancelar
         let what, cost, idx;
-        if (passiveLocked) { what = "passiva"; cost = c[0]; idx = 0; }
-        else if (vr < 2) { what = `redução de custo ${vr + 1}`; cost = c[1 + vr]; idx = 0; }
+        const redFirst = baseCost(id) >= 6 && vr < 2;                  // caro: baixar o custo vale mais que a passiva
+        if (passiveLocked && !redFirst) { what = "passiva"; cost = c[0]; idx = 0; }
+        else if (vr < 2) { what = `redução de custo ${vr + 1}`; cost = c[1 + vr]; idx = passiveLocked ? 1 : 0; }
         else { what = "ovo"; cost = c[3]; idx = 0; if ((gd.eggs?.length || 0) >= 95) break; }
         if ((sd.candyCount || 0) < cost) break;
         if (!selectStarter(h, id)) break;
@@ -681,7 +685,17 @@
       const gr = STARTER_GROW[id] || [t[0], t[0]];
       // 60% a forma final, 40% o que ele é no meio do jogo (nível 35): quem só fica forte depois do nível 50 pesa menos
       const pow = (0.6 * f(t[0]) + 0.4 * f(gr[1]) + Math.max(0, t[2] - 100) * 0.4 + Math.max(0, t[3] - 80) * 0.3) * (passive ? 1.06 : 1) * abM * (id === 789 ? 0.5 : 1);   // Cosmog: Cosmoem não ataca e a Flauta Sol/Lua é rara
-      return { id, cost, pow, types: t[1], bst: t[0], luck };
+      // investimento (Leo, 26/12): inicial caro (custo base >= 5) que ainda não teve as 2 reduções ganha doces jogando
+      // (amizade) e fica mais barato nas próximas runs. Vale mais quanto mais forte e quanto mais perto da próxima redução.
+      let inv = 0;
+      try {
+        const sd = gd.starterData[id] || {}, bc = baseCost(id), vr = sd.valueReduction || 0;
+        if (bc >= 5 && vr < 2) {
+          const need = CANDY_COST[Math.min(10, bc) - 1][1 + vr], have = sd.candyCount || 0;
+          inv = pow * CONFIG.investirEmCaros * ((2 - vr) / 2) * (0.7 + 0.3 * Math.min(1, have / need));
+        }
+      } catch {}
+      return { id, cost, pow, types: t[1], bst: t[0], luck, inv };
     };
     // v0.24.16: os 40 mais fortes + os melhores baratos de cada custo (um lendário de custo 9 precisa de um
     // parceiro de custo 1, e antes o corte nos 45 mais fortes tirava todos os baratos) + os shiny (sorte).
@@ -698,7 +712,8 @@
       let v = pows.reduce((a, p, i) => a + p * (W[i] || 0), 0);
       const types = new Set(team.flatMap(x => x.types));
       v += types.size * 12;
-      v += Math.min(14, team.reduce((a, x) => a + x.luck, 0)) * CONFIG.sorteNoTimeInicial;   // sorte = recompensas melhores a run toda
+      v += Math.min(14, team.reduce((a, x) => a + x.luck, 0)) * CONFIG.sorteNoTimeInicial;
+      v += team.reduce((a, x) => a + (x.inv || 0), 0);   // sorte = recompensas melhores a run toda
       for (let a = 0; a < 18; a++) {                                 // fraqueza em comum sem ninguém que resista
         let weak = 0, res = 0;
         for (const x of team) { const e = effVs(a, x.types); if (e > 1) weak++; else if (e < 1) res++; }
@@ -888,7 +903,7 @@
         await sleep(300);
       }
       const got = (h.partyStarterIds || []).length;
-      log(`Time montado sozinho: ${names.join(", ")} (${got}/${plan.team.length}, sorte ${Math.min(14, plan.team.reduce((a, x) => a + (x.luck || 0), 0))}, nota ${Math.round(plan.v)}${plan.bestV ? ` de ${Math.round(plan.bestV)}, sorteado entre ${plan.pool}` : ""}).`);
+      log(`Time montado sozinho: ${names.join(", ")} (${got}/${plan.team.length}${plan.team.some(x => x.inv > 0) ? `, investindo em ${plan.team.filter(x => x.inv > 0).length} caro(s)` : ""}, sorte ${Math.min(14, plan.team.reduce((a, x) => a + (x.luck || 0), 0))}, nota ${Math.round(plan.v)}${plan.bestV ? ` de ${Math.round(plan.bestV)}, sorteado entre ${plan.pool}` : ""}).`);
       if (!got) { stopBot("Não consegui adicionar o time. Grave o time (botão 'Gravar time') ou desligue o time automático."); return; }
       await press("SUBMIT");
     } finally { ctx.busy = false; }

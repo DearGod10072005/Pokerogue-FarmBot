@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.24.18
+// @version      0.25.0
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -58,8 +58,9 @@
     gastarDoces: true,
     variarTime: true,          // v0.22.6: cada run sorteia um time entre os de nota até 10% abaixo do melhor
     // Com "Habilitar Novas Tentativas" ligado no jogo: quantas vezes repetir a mesma onda quando o time cai (0 = nunca)
-    tentativasPorOnda: 3,
-    tentativasChefeFinal: 10,   // v0.24.9: na onda 200 desistir joga a run inteira fora; tenta mais vezes
+    tentativasPorOnda: 60,
+    refazerVitoriaCara: 8,      // v0.25: venceu perdendo 2+ Pokémon sem dinheiro pra reviver: refaz a luta até N vezes (0 desliga; metade antes da onda 100, o dobro da 160 em diante)
+    tentativasChefeFinal: 60,   // v0.24.9: na onda 200 desistir joga a run inteira fora; tenta mais vezes
 
     // Aprender golpes novos? true = troca o golpe mais fraco do líder pelo novo.
     aprenderGolpes: true,
@@ -129,7 +130,7 @@
 
   // ---------------- estado persistente ----------------
   // v0.24.3 (Leo pediu): versão no painel. Lê do Tampermonkey; se não der, usa a escrita aqui (manter igual ao @version).
-  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.18"; })();
+  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.25.0"; })();
   const LS = "farmbot_v1_";
   const load = (k, d) => { try { const v = localStorage.getItem(LS + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
   const save = (k, v) => localStorage.setItem(LS + k, JSON.stringify(v));
@@ -294,8 +295,12 @@
     {
       const byType = {};
       let extra = 0, setup = 0;
+      const late = CONFIG.modoDeJogo === "classico" && (SCENE?.currentBattle?.waveIndex || 0) >= 60;
       for (const mv of moves) {
-        const v = evalMove(pokemon, mv, []);
+        let v = evalMove(pokemon, mv, []);
+        // v0.25: as duas lutas que mais encerram a run no fim são sempre contra Dragão: Mega Rayquaza do rival (195) e
+        // Eternatus (200). Da onda 60 em diante, golpe de Gelo, Fada ou Dragão vale mais (Gelo bate 4x no Rayquaza).
+        if (v > 0 && late) v *= mv.type === 14 ? 1.4 : mv.type === 17 || mv.type === 15 ? 1.2 : 1;
         if (v <= 0) {
           const fx = statEffects(mv).self;
           const sp = 12 * Math.max(0, fx[myStat] || 0) + 6 * Math.max(0, fx[5] || 0) + 3 * (Math.max(0, fx[2] || 0) + Math.max(0, fx[4] || 0))
@@ -695,7 +700,10 @@
           inv = pow * CONFIG.investirEmCaros * ((2 - vr) / 2) * (0.7 + 0.3 * Math.min(1, have / need));
         }
       } catch {}
-      return { id, cost, pow, types: t[1], bst: t[0], luck, inv };
+      const ex = STARTER_EXT[id], aa = gd.starterData[id]?.abilityAttr || 1, em = gd.starterData[id]?.eggMoves || 0;
+      const abs = ex ? ex[1].filter((x, i) => x && (aa & (1 << i))) : [];
+      const egg = ex ? ex[3].filter((m, i) => (em & (1 << i)) && STARTER_MOVE[m] && STARTER_MOVE[m][2] !== 2).map(m => STARTER_MOVE[m][1]) : [];
+      return { id, cost, pow, types: t[1], bst: t[0], luck, inv, abs, egg, phys: (STARTER_FINAL[id] || [1, 0])[0] >= (STARTER_FINAL[id] || [1, 0])[1] };
     };
     // v0.24.16: os 40 mais fortes + os melhores baratos de cada custo (um lendário de custo 9 precisa de um
     // parceiro de custo 1, e antes o corte nos 45 mais fortes tirava todos os baratos) + os shiny (sorte).
@@ -710,17 +718,9 @@
     const score = team => {
       const pows = team.map(x => x.pow).sort((a, b) => b - a);
       let v = pows.reduce((a, p, i) => a + p * (W[i] || 0), 0);
-      const types = new Set(team.flatMap(x => x.types));
-      v += types.size * 12;
-      v += Math.min(14, team.reduce((a, x) => a + x.luck, 0)) * CONFIG.sorteNoTimeInicial;
-      v += team.reduce((a, x) => a + (x.inv || 0), 0);   // sorte = recompensas melhores a run toda
-      for (let a = 0; a < 18; a++) {                                 // fraqueza em comum sem ninguém que resista
-        let weak = 0, res = 0;
-        for (const x of team) { const e = effVs(a, x.types); if (e > 1) weak++; else if (e < 1) res++; }
-        if (weak >= 2 && !res) v -= 15 * (weak - 1);
-      }
-      if (team.some(x => x.types.includes(8) || x.types.includes(17))) v += 25;   // Aço/Fada contra o Eternatus
-      if (team.some(x => x.types.some(t => [4, 13, 14, 15].includes(t)))) v += 15; // Terra/Psíquico/Gelo/Dragão batem nele
+      v += Math.min(14, team.reduce((a, x) => a + x.luck, 0)) * CONFIG.sorteNoTimeInicial;   // sorte = recompensas melhores a run toda
+      v += team.reduce((a, x) => a + (x.inv || 0), 0);
+      v += 600 * (synergy(team, new Set(team.flatMap(x => x.types.concat(x.egg)))) - 1);       // v0.25: o conjunto, não só cada um
       return v;
     };
     let best = null;
@@ -1233,18 +1233,37 @@
       pow += normLv ? statSum(p) * normLv / Math.max(1, p.level || normLv) : statSum(p);   // v0.24.11: mesma régua de nível
       try { for (const pm of p.getMoveset()) { const mv = pm?.getMove(); if (mv && mv.category !== 2 && mv.power > 0) atkTypes.add(mv.type); } } catch {}
     }
-    let cov = 0;
-    for (let d = 0; d < 18; d++) if ([...atkTypes].some(a => TYPE_CHART[a] && effVs(a, [d]) > 1)) cov++;
-    let stacked = 0, resist = 0;
+    const abOf = p => { const r = []; try { r.push(p.getAbility()?.id); } catch {} try { if (p.hasPassive?.()) r.push(p.getPassiveAbility()?.id); } catch {} return r; };
+    return pow * synergy(team.map(p => ({ types: typesOf(p), abs: abOf(p), phys: (baseOf(p)[1] || 0) >= (baseOf(p)[3] || 0) })), atkTypes);
+  }
+  // v0.25 (Leo, 26/12: "pensar nos Pokémon como um conjunto, times com boa sinergia"): nota do conjunto, perto de 1.
+  // Conta: tipos que o time bate com vantagem, se a fraqueza de cada um é coberta por um parceiro que resiste, fraqueza
+  // empilhada, mistura de físico e especial, clima/terreno que ajuda um parceiro, e resposta pro Eternatus.
+  const COMBOS = [
+    { on: [2], types: [10], abs: [33, 44, 93] },            // Drizzle: Água, Swift Swim, Rain Dish, Hydration
+    { on: [70, 288], types: [9], abs: [34, 94, 102] },      // Drought/Orichalcum Pulse: Fogo, Chlorophyll, Solar Power, Leaf Guard
+    { on: [45, 245], types: [5], abs: [146, 159, 8] },      // Sand Stream/Sand Spit: Pedra, Sand Rush, Sand Force, Sand Veil
+    { on: [117], types: [14], abs: [202, 81, 115] },        // Snow Warning: Gelo, Slush Rush, Snow Cloak, Ice Body
+    { on: [226, 289], types: [12], abs: [207, 281] },       // Electric Surge/Hadron Engine: Elétrico, Surge Surfer, Quark Drive
+    { on: [229], types: [11], abs: [179] },                 // Grassy Surge: Planta, Grass Pelt
+    { on: [227], types: [13], abs: [] },                    // Psychic Surge: Psíquico
+  ];
+  function synergy(ms, atkTypes) {
+    if (!ms.length) return 1;
+    const atk = [...atkTypes].filter(a => TYPE_CHART[a]);
+    let cov = 0; for (let d = 0; d < 18; d++) if (atk.some(a => effVs(a, [d]) > 1)) cov++;
+    let weakN = 0, coverN = 0, stacked = 0;
     for (let a = 0; a < 18; a++) {
-      let weak = 0, res = 0;
-      for (const p of team) { const e2 = effVs(a, typesOf(p)); if (e2 > 1) weak++; else if (e2 < 1) res++; }
-      if (weak >= 3) stacked += weak - 2;
-      if (res > 0) resist++;
+      const ef = ms.map(m => effVs(a, m.types)), w = ef.filter(x => x > 1).length, r = ef.filter(x => x < 1).length;
+      weakN += w; if (r) coverN += w;                       // fraqueza coberta: tem pra quem trocar
+      if (w >= 2 && w > r) stacked += w - Math.max(1, r);
     }
-    // Pra o Eternatus: ter Aço e Fada no time
-    const eter = (team.some(p => typesOf(p).includes(T.STEEL)) ? 0.03 : 0) + (team.some(p => typesOf(p).includes(T.FAIRY)) ? 0.03 : 0);
-    return pow * (1 + 0.25 * cov / 18 + 0.1 * resist / 18 - 0.04 * stacked + eter);
+    let combo = 0;
+    for (const c of COMBOS) ms.forEach((m, i) => { if (m.abs.some(x => c.on.includes(x))) combo += ms.filter((o, j) => j !== i && (o.types.some(t => c.types.includes(t)) || o.abs.some(x => c.abs.includes(x)))).length; });
+    const mix = ms.some(m => m.phys) && ms.some(m => !m.phys) ? 0.03 : 0;
+    const has = t => ms.some(m => m.types.includes(t));
+    const eter = (has(8) ? 0.03 : 0) + (has(17) ? 0.03 : 0) + ([4, 13, 14, 15].some(t => atk.includes(t)) ? 0.03 : 0) + (atk.includes(14) ? 0.03 : 0);
+    return 0.8 + 0.25 * cov / 18 + 0.15 * (weakN ? coverN / weakN : 1) - 0.03 * stacked + Math.min(0.08, 0.04 * combo) + mix + eter;
   }
   // Foco em vencer: o Pokémon só vale a captura se deixar o time melhor.
   // Time cheio: precisa existir uma troca que melhore a nota do time em 5%+ (releaseTarget).
@@ -1660,26 +1679,177 @@
   // Pokémon (e a cada tentativa um turno antes), usa a 2ª melhor opção em vez da mesma.
   function battlePlan() {
     const plan = battlePlanCore();
-    try {
-      const b = SCENE.currentBattle, wv = b?.waveIndex || 0, turn = b?.turn || 0;
-      const R = S.retry;
-      if (!retryDeviateNow() || !plan) return plan;
-      // alternativa: outro golpe de dano (o melhor depois do escolhido); na 3ª tentativa vale trocar de Pokémon
-      const me = SCENE.getPlayerField()[0], e = SCENE.getEnemyField().filter(x => x && !x.isFainted())[0];
-      if (!me || !e) return plan;
-      const usable = me.getMoveset().map((pm, i) => ({ pm, i, mv: pm?.getMove() })).filter(x => { try { return x.pm && x.pm.isUsable(me, false, true)[0]; } catch { return !!x.pm; } });
-      const alts = usable.filter(x => !(plan.type === "move" && x.i === plan.slot) && x.mv && x.mv.category !== 2)
-        .map(x => ({ x, v: moveValue(me, e, x.mv).sc })).filter(o => o.v > 0).sort((a, b) => b.v - a.v);
-      ctx.deviated = true;
-      if (R.n >= 3 || plan.type !== "move" || !alts.length) {
-        let best = -1, bm = -99;
-        SCENE.getPlayerParty().forEach((p, i) => { if (i === 0 || p.isFainted()) return; const m = matchup(p, e, true); if (m > bm) { bm = m; best = i; } });
-        if (best > 0 && plan.type !== "switch") return { type: "switch", target: best, why: `Nova tentativa ${R.n}: no turno ${turn} troco por ${SCENE.getPlayerParty()[best].name} em vez de repetir.` };
-      }
-      if (alts.length) { log(`Nova tentativa ${R.n}: no turno ${turn} uso ${alts[0].x.mv.name} em vez de repetir a jogada que perdeu.`); return { type: "move", slot: alts[0].x.i }; }
-    } catch (err) { console.warn(err); }
+    try { return searchPick("cmd0", plan, () => commandAlts(0)); } catch (err) { console.warn(err); }
     return plan;
   }
+
+  // ---------------- v0.25: busca nas novas tentativas ----------------
+  // O PokéRogue usa sorteio fixo por onda: as mesmas jogadas dão o mesmo resultado. Então cada tentativa anota as decisões
+  // (golpe, alvo, troca, quem entra) e quanto do time inimigo caiu. A próxima refaz a melhor tentativa até um ponto,
+  // muda uma decisão ali e segue jogando normal. Cada tentativa parte da melhor até agora, em vez de começar do zero.
+  const srch = () => {
+    const wv = SCENE.currentBattle?.waveIndex || 0;
+    if (!ctx.sr || ctx.sr.w !== wv) {
+      const o = load("sr", null);                                     // a página foi recarregada no meio da busca desta onda
+      if (o && o.w === wv && o.run === S.runs) { ctx.sr = o; return o; }
+      ctx.sr = { w: wv, n: 0, acts: [], pool: [], tried: {}, cut: -1, base: null, last: null, best: 0, bestN: 0, run: S.runs, wins: 0, final: false };
+    }
+    return ctx.sr;
+  };
+  const actKey = a => !a ? "-" : a.type === "switch" ? `s${a.target}` : a.type === "pre" ? `p${a.target}` : a.type === "tera" ? `t${a.slot}` : `m${a.slot}:${a.target ?? -1}`;
+  // Quanto da luta foi vencido: vida tirada do time inimigo (fase 2 do chefe final vale mais) + um pouco da nossa vida
+  function searchScore() {
+    let mx = 0, hp = 0, p2 = 0;
+    for (const e of SCENE.getEnemyParty()) { if (!e) continue; mx += e.getMaxHp(); hp += Math.max(0, e.hp); if (eternaPhase(e) === 2) p2 = 1; }
+    let my = 0, mm = 0; for (const p of SCENE.getPlayerParty()) { my += Math.max(0, p.hp); mm += p.getMaxHp(); }
+    return p2 + (mx ? 1 - hp / mx : 0) + (mm ? my / mm : 0) * 0.05;
+  }
+  // Quem está na frente: fração da nossa vida menos a do inimigo (time inteiro)
+  function searchBal() {
+    const f = L => { let h = 0, m = 0; for (const p of L) if (p) { h += Math.max(0, p.hp); m += p.getMaxHp(); } return m ? h / m : 0; };
+    return f(SCENE.getPlayerParty()) - f(SCENE.getEnemyParty());
+  }
+  function searchMaxTries(wv) {
+    let fb = false; try { fb = !!SCENE.gameMode?.isBattleClassicFinalBoss?.(wv); } catch {}
+    if (fb) return CONFIG.tentativasChefeFinal || 0;
+    return wv >= 100 ? CONFIG.tentativasPorOnda : Math.min(CONFIG.tentativasPorOnda, wv >= 40 ? 25 : 8);
+  }
+  // Guarda a busca fora da memória (só os campos simples das jogadas), pra continuar depois de recarregar a página
+  function searchSave() {
+    const R = srch();
+    const simple = a => { if (!a || typeof a !== "object") return a ?? null; const o = {}; for (const [k, v] of Object.entries(a)) if (v === null || ["string", "number", "boolean"].includes(typeof v)) o[k] = v; return o; };
+    const L = acts => acts && acts.map(x => ({ ...x, a: simple(x.a) }));
+    try { save("sr", { ...R, last: null, acts: L(R.acts), base: L(R.base), pool: R.pool.map(x => ({ sc: x.sc, acts: L(x.acts) })) }); } catch (e) { console.warn(e); }
+  }
+  // Próxima tentativa = refazer igual à melhor (já escolhida), sem mudar nada
+  function searchFinal() {
+    const R = srch();
+    R.n++; R.acts = []; R.last = null; R.div = false; R.base = R.pool[0].acts; R.cut = 1e9; R.final = true;
+  }
+  // Estado do time depois de vencer, de 0 a 1: quem está de pé (e com quanta vida), pesando os mais fortes
+  function winQuality() {
+    let a = 0, t = 0;
+    for (const p of SCENE.getPlayerParty()) { const w = statSum(p); t += w; if (!p.isFainted()) a += w * (0.6 + 0.4 * p.hp / p.getMaxHp()); }
+    return t ? a / t : 1;
+  }
+  // v0.25: vitória cara. Vencer com 4 desmaiados e sem dinheiro só empurra a derrota pra luta seguinte. A run salva é a do
+  // começo da onda (como no "Salvar e sair"), então recarregar antes de pegar a recompensa refaz a luta. Refaz algumas
+  // vezes procurando uma vitória melhor e no fim repete a melhor que achou.
+  // no fim da run (Elite 4, campeão, rival) as lutas vêm coladas: vale insistir o dobro
+  const winTries = w => Math.ceil((CONFIG.refazerVitoriaCara || 0) * (w >= 160 ? 2 : w >= 100 ? 1 : 0.5));
+  function costlyWin(wave) {
+    if (!CONFIG.refazerVitoriaCara || CONFIG.modoDeJogo !== "classico" || wave < 20 || wave >= 200 || freeHealNext(wave)) return false;
+    if (SCENE.currentBattle?.isBattleMysteryEncounter?.()) return false;
+    const R = srch();
+    if (!R.acts.length || R.acts.some(a => a.k === "ball") || R.final) return false;
+    const party = SCENE.getPlayerParty(), ws = ctx.waveStart && ctx.waveStart.w === wave ? ctx.waveStart : null;
+    const down = party.filter(p => p.isFainted()).length, lost = down - (ws ? ws.down : 0);
+    // 1 desmaiado que dá pra pagar o Revive não justifica refazer; 2 ou mais, só se sobrar bastante dinheiro
+    const rc = Math.max(1, shopReviveCost()), money = SCENE.money || 0, canPay = money >= rc * 6 ? 2 : money >= rc * 1.3 ? 1 : 0;
+    const q = winQuality(), sc = 2 + q, max = winTries(wave);
+    if (lost <= canPay && !R.wins) return false;
+    const best = R.pool.length ? R.pool[0].sc : 0;
+    if (lost > canPay && R.wins < max) {
+      R.wins++;
+      const n = R.wins;
+      searchNext(sc); searchSave();
+      log(`Venci a onda ${wave}, mas perdi ${lost} Pokémon (${down} desmaiados, ₽${SCENE.money || 0}). Refazendo a luta pra vencer melhor (${n}/${max}). Time com ${Math.round(q * 100)}%, melhor até agora ${Math.round((R.pool[0].sc - 2) * 100)}%.`);
+      return true;
+    }
+    if (best > sc + 0.03) { searchFinal(); searchSave(); log(`Onda ${wave}: repetindo a melhor vitória que achei (time com ${Math.round((best - 2) * 100)}%).`); return true; }
+    if (R.wins) log(`Onda ${wave}: fico com esta vitória (time com ${Math.round(q * 100)}%).`);
+    return false;
+  }
+  // Terminou uma tentativa: guarda e escolhe de onde a próxima parte
+  function searchNext(won) {
+    const R = srch();
+    const sc = won || searchScore();
+    if (R.final) { R.final = false; R.pool.shift(); }                 // a repetição saiu diferente e perdeu: descarta
+    if (R.acts.length) R.pool.push({ sc, acts: R.acts });
+    if (sc > R.best + 0.01) { R.best = sc; R.bestN = R.n; }
+    R.pool.sort((a, b) => b.sc - a.sc); R.pool = R.pool.slice(0, 5);
+    R.n++; R.div = false; R.acts = []; R.last = null; R.cut = -1; R.base = null;
+    if (R.pool.length) {
+      const P = R.pool[0].sc >= 2 ? R.pool.filter(x => x.sc >= 2) : R.pool;   // já venceu: parte só das vitórias
+      const b = P[Math.random() < 0.6 ? 0 : Math.floor(Math.random() * P.length)];
+      let lim = b.acts.findIndex(a => a.k === "ball"); if (lim < 0) lim = b.acts.length;
+      R.base = b.acts;
+      // onde mexer: perto dos momentos em que a luta piorou (nossa vida caiu mais que a do inimigo), que é onde houve erro
+      const W = []; let tot = 0;
+      for (let i = 0; i < lim; i++) {
+        const nx = b.acts[Math.min(b.acts.length - 1, i + 1)]?.bal ?? -1, n2 = i + 2 < b.acts.length ? b.acts[i + 2].bal : -1;
+        const w = 0.06 + Math.max(0, (b.acts[i].bal ?? 0) - Math.min(nx, n2)); W.push(w); tot += w;
+      }
+      let r = Math.random() * tot; R.cut = Math.max(0, lim - 1);
+      if (Math.random() < 0.4) R.cut = Math.floor((1 - Math.random() * 0.35) * Math.max(1, lim) * 0.9999);   // ou no terço final
+      else for (let i = 0; i < W.length; i++) { r -= W[i]; if (r <= 0) { R.cut = i; break; } }
+    }
+    return sc;
+  }
+  // kind = tipo da decisão; plan = o que o bot faria; alts() = [{a, v}] opções possíveis com peso
+  function searchPick(kind, plan, alts) {
+    const R = srch(), b = SCENE.currentBattle, f = SCENE.getPlayerField().map(p => p?.id).join(",");
+    const same = `${kind}:${b?.turn}:${f}:${SCENE.getEnemyField().map(p => p?.id).join(",")}`;
+    if (R.last && R.last.same === same && kind.startsWith("cmd")) {   // a mesma tela voltou (golpe recusado etc.)
+      if (++R.last.rep <= 1) return R.last.a;
+      return plan;
+    }
+    const i = R.acts.length;
+    const st = SCENE.getPlayerField().concat(SCENE.getEnemyField()).map(p => `${p?.species?.speciesId}/${p?.hp}`).join(" ");
+    let a = plan;
+    if (R.n > 0) {
+      const b0 = R.base && R.base[i];
+      if (b0 && i <= R.cut && b0.st !== st && !R.div) { R.div = true; log(`  (tentativa ${R.n}: a luta saiu diferente na jogada ${i}: ${b0.st} x ${st})`); }
+      if (b0 && i < R.cut && b0.k === kind) a = b0.a;
+      else if (R.final) { /* repetição da melhor: segue o plano normal onde não casa */ }
+      else if (i === R.cut || (i > R.cut && Math.random() < 0.12)) {
+        const pre = R.acts.map(x => actKey(x.a)).join("|");
+        const T = R.tried[pre] = R.tried[pre] || [];
+        if (plan && !T.includes(actKey(plan))) T.push(actKey(plan));
+        if (b0 && i === R.cut && !T.includes(actKey(b0.a))) T.push(actKey(b0.a));
+        const L = (alts() || []).filter(o => o.v > 0 && !T.includes(actKey(o.a)));
+        let r = Math.random() * L.reduce((q, o) => q + o.v, 0), pick = null;
+        for (const o of L) { r -= o.v; if (r <= 0) { pick = o.a; break; } }
+        if (pick) { a = pick; T.push(actKey(pick)); if (i === R.cut) log(`Tentativa ${R.n}: refiz ${i} jogada(s) e mudei: ${pick.name || actKey(pick)}.`); }
+      } else if (i < R.cut) R.cut = i;                                 // a luta saiu diferente: muda a partir daqui
+    }
+    R.acts.push({ k: kind, a, st, bal: searchBal() });
+    R.last = { same, a, rep: 0 };
+    return a;
+  }
+  // Todas as jogadas possíveis de quem está em campo, com um peso pelo quanto parecem boas
+  function commandAlts(fi) {
+    const me = SCENE.getPlayerField()[fi], dbl = !!SCENE.currentBattle?.double;
+    const en = SCENE.getEnemyField().filter(x => x && !x.isFainted());
+    if (!me || !en.length) return [];
+    const out = [];
+    let top = 1;
+    me.getMoveset().forEach((pm, i) => {
+      const mv = pm?.getMove(); if (!mv || banned(mv)) return;
+      try { if (!pm.isUsable(me, false, true)[0]) return; } catch {}
+      if (mv.category === 2) { out.push({ a: { type: "move", slot: i, target: dbl ? en[0].getBattlerIndex() : -1, name: mv.name }, v: moveFails(me, en[0], mv) ? 0 : 0.35 }); return; }
+      const ally = dbl ? SCENE.getPlayerField()[1 - fi] : null;
+      if (ally && !ally.isFainted() && SPREAD_ALL.includes(mv.moveTarget) && (simDamage(ally, me, mv) || 0) * 0.75 >= ally.hp) return;
+      for (const e of en) { const sc = moveValue(me, e, mv).sc / Math.max(1, e.getMaxHp()); if (sc > 0) { out.push({ a: { type: "move", slot: i, target: dbl ? e.getBattlerIndex() : -1, name: mv.name }, d: sc }); top = Math.max(top, 0); } }
+    });
+    const best = Math.max(0.0001, ...out.map(o => o.d || 0));
+    for (const o of out) if (o.d) o.v = 0.05 + o.d / best;
+    let trapped = false; try { trapped = !!me.isTrapped?.(); } catch {}
+    const nf = dbl ? 2 : 1;
+    if (!trapped) SCENE.getPlayerParty().forEach((p, i) => {
+      if (i < nf || p.isFainted() || (dbl && ctx.planned?.swTo === i)) return;
+      const m = Math.max(...en.map(e => { try { return matchup(p, e, true); } catch { return -5; } }));
+      out.push({ a: { type: "switch", target: i, name: `troca por ${p.name}`, why: `Busca: trocando por ${p.name}.` }, v: Math.max(0.08, 0.4 + 0.08 * Math.max(-4, Math.min(6, m))) });
+    });
+    if (!dbl && CONFIG.usarTera) {
+      try { const h = SCENE.ui.getHandler(); if (h.canTera && h.canTera() && !me.isTerastallized) { const o = out.filter(x => x.d).sort((x, y) => y.d - x.d)[0]; if (o) out.push({ a: { type: "tera", slot: o.a.slot, why: `Terastalizando ${me.name}.`, name: "Tera" }, v: 0.5 }); } } catch {}
+    }
+    return out;
+  }
+  const benchAlts = (list, type) => {
+    const en = SCENE.getEnemyField().filter(x => x && !x.isFainted());
+    return list.map(i => { const p = SCENE.getPlayerParty()[i]; const m = en.length ? Math.max(...en.map(e => { try { return matchup(p, e, true); } catch { return -5; } })) : 0; return { a: { type, target: i, name: p.name }, v: Math.max(0.15, 0.6 + 0.08 * Math.max(-5, Math.min(6, m))) }; });
+  };
   // ---------------- v0.22.4: golpes de dois turnos que escondem o inimigo ----------------
   // Log 14/12 (onda 115, Lysandre): Gyarados usou Bounce e o bot atacou 3 vezes no vazio (Fezandipiti e Cloyster
   // agiam antes dele, com ele no ar). No jogo, golpe contra alvo escondido erra, menos os que têm HitsTagAttr
@@ -2241,6 +2411,8 @@
     try { if (CONFIG.capturarNovos && catchPlan()) return -1; } catch {}   // vai capturar: deixa a captura agir
     const party = SCENE.getPlayerParty();
     const top = Math.max(...party.filter(p => !p.isFainted()).map(p => p.level || 0));
+    // v0.25: no começo o XP vai pro mais forte até ele bater no limite de nível da onda; só depois os atrasados treinam
+    try { if (wv < 60 && top < SCENE.getMaxExpLevel()) return -1; } catch {}
     let best = -1, bestL = 1e9;
     party.forEach((p, i) => {
       if (i === fi || p.isFainted() || p.isOnField?.() || (p.level || 0) > top - Math.max(3, Math.min(8, Math.round(top * 0.2)))) return;
@@ -2325,51 +2497,12 @@
   const SPREAD_ENEMY = [6, 8], SPREAD_ALL = [2, 4];
   // Escolhe golpe + alvo para o Pokémon da posição fi, focando o inimigo que dá pra derrubar e evitando acertar o parceiro.
   // anota o turno em que o primeiro Pokémon nosso caiu nesta tentativa; diz se este é o turno de mudar a jogada
-  function retryDeviateNow() {
-    const b = SCENE.currentBattle, wv = b?.waveIndex || 0, turn = b?.turn || 0;
-    const R = S.retry;
-    const fainted = SCENE.getPlayerParty().filter(p => p.isFainted()).length;
-    const key = wv + ":" + (R && R.w === wv ? R.n : 0);
-    if (ctx.faintTrackWave !== key) { ctx.faintTrackWave = key; ctx.faintBase = fainted; ctx.firstFaintTurn = 0; ctx.deviated = false; }
-    if (!ctx.firstFaintTurn && fainted > ctx.faintBase) { ctx.firstFaintTurn = Math.max(1, turn - 1); if (R && R.w === wv) R.cur = ctx.firstFaintTurn; else S.lastFaint = { w: wv, t: ctx.firstFaintTurn }; persist(); }
-    if (!R || R.w !== wv || !R.n || ctx.deviated) return false;
-    return turn === Math.max(1, (R.prevFaint || 1) - (R.n - 1));
-  }
-  // v0.24.5 (log 15, 24/12): no chefe final o primeiro desmaio é sempre na fase 1, então as 3 tentativas mudavam só a
-  // fase 1 e a fase 2 (dupla contra E-Max Eternatus) saía idêntica todas as vezes. Agora a fase 2 tem a própria
-  // referência: anota o turno (contado do começo da fase 2) em que o primeiro caiu e muda a jogada antes dele.
-  function finalP2DeviateNow() {
-    const b = SCENE.currentBattle, wv = b?.waveIndex || 0, turn = b?.turn || 0;
-    let fb = false; try { fb = !!SCENE.gameMode?.isBattleClassicFinalBoss?.(wv); } catch {}
-    if (!fb || !b?.double) return false;
-    const R = S.retry, n = R && R.w === wv ? R.n : 0;
-    const fainted = SCENE.getPlayerParty().filter(p => p.isFainted()).length;
-    const key = wv + ":" + n;
-    if (ctx.p2Key !== key) { ctx.p2Key = key; ctx.p2Start = turn; ctx.p2Base = fainted; ctx.p2Faint = 0; ctx.p2Dev = false; }
-    const rel = turn - ctx.p2Start + 1;
-    if (!ctx.p2Faint && fainted > ctx.p2Base) { ctx.p2Faint = Math.max(1, rel - 1); if (n) R.cur2 = ctx.p2Faint; else S.lastFaint2 = { w: wv, t: ctx.p2Faint }; persist(); }
-    if (!n || ctx.p2Dev) return false;
-    return rel === Math.max(1, (R.prevFaint2 || 1) - (n - 1));
-  }
-  // Dupla: na nova tentativa, o primeiro Pokémon muda o alvo (ou o golpe) no turno escolhido
   function doublesPlan(fi) {
     const plan = doublesPlanCore(fi);
     try {
-      const d1 = retryDeviateNow(), d2 = finalP2DeviateNow();
-      if (fi !== 0 || !(d1 || d2) || plan?.type === "switch") return plan;
-      ctx.deviated = true; if (d2) ctx.p2Dev = true;
-      const R = S.retry, turn = SCENE.currentBattle?.turn || 0;
-      const me = SCENE.getPlayerField()[0];
-      const enemies = SCENE.getEnemyField().filter(x => x && !x.isFainted());
-      if (!me || !plan) return plan;
-      if (enemies.length >= 2 && plan.target >= 0) {
-        const other = enemies.find(x => (x.getBattlerIndex?.() ?? -1) !== plan.target);
-        if (other) { log(`Nova tentativa ${R.n} (dupla): no turno ${turn} ${me.name} ataca ${other.name} em vez do mesmo alvo.`); return { ...plan, type: "move", target: other.getBattlerIndex() }; }
-      }
-      const usable = me.getMoveset().map((pm, i) => ({ pm, i, mv: pm?.getMove() })).filter(x => { try { return x.pm && x.pm.isUsable(me, false, true)[0]; } catch { return !!x.pm; } });
-      const e = enemies[0];
-      const alts = usable.filter(x => x.i !== plan.slot && x.mv && x.mv.category !== 2).map(x => ({ x, v: moveValue(me, e, x.mv).sc })).filter(o => o.v > 0).sort((a, b) => b.v - a.v);
-      if (alts.length) { log(`Nova tentativa ${R.n} (dupla): no turno ${turn} ${me.name} usa ${alts[0].x.mv.name} em vez de repetir.`); return { type: "move", slot: alts[0].x.i, target: e.getBattlerIndex?.() ?? -1 }; }
+      const a = searchPick("cmd" + fi, plan, () => commandAlts(fi));
+      if (a && a.type === "switch") { ctx.planned = ctx.planned || {}; ctx.planned.swTo = a.target; }
+      return a;
     } catch (err) { console.warn(err); }
     return plan;
   }
@@ -2622,9 +2755,9 @@
     AMULET_COIN: 40, LEFTOVERS: 40, SHELL_BELL: 35, KINGS_ROCK: 35, FOCUS_BAND: 30, WIDE_LENS: 25, MULTI_LENS: 30,
     MINI_BLACK_HOLE: 30, BERRY_POUCH: 30, HEALING_CHARM: 25, REVIVER_SEED: 25, QUICK_CLAW: 20, SCOPE_LENS: 15,
     EXP_SHARE: 35, EXP_CHARM: 30, SUPER_EXP_CHARM: 35, GOLDEN_EXP_CHARM: 35, LUCKY_EGG: 30, GOLDEN_EGG: 35,
-    RARE_CANDY: 30, RARER_CANDY: 35, EVOLUTION_ITEM: 30, RARE_EVOLUTION_ITEM: 30, MEGA_BRACELET: 35,
-    ATTACK_TYPE_BOOSTER: 25, BASE_STAT_BOOSTER: 25, SPECIES_STAT_BOOSTER: 15, EVIOLITE: 10,
-    SOOTHE_BELL: 5, CATCHING_CHARM: 20, SHINY_CHARM: 20, ABILITY_CHARM: 10, GOLDEN_PUNCH: 15,
+    RARE_CANDY: 22, RARER_CANDY: 35, EVOLUTION_ITEM: 30, RARE_EVOLUTION_ITEM: 30, MEGA_BRACELET: 35,
+    ATTACK_TYPE_BOOSTER: 30, BASE_STAT_BOOSTER: 32, SPECIES_STAT_BOOSTER: 15, EVIOLITE: 10,
+    SOOTHE_BELL: 5, CATCHING_CHARM: 20, SHINY_CHARM: 20, ABILITY_CHARM: 10, GOLDEN_PUNCH: 25, SOUL_DEW: 25,
     VOUCHER_PREMIUM: 40, VOUCHER_PLUS: 35, VOUCHER: 30, MASTER_BALL: 40, ROGUE_BALL: 15,
     NUGGET: 5, BIG_NUGGET: 8, RELIC_GOLD: 10, DIRE_HIT: -5, TEMP_STAT_STAGE_BOOSTER: -10, PP_UP: 0, PP_MAX: 5, MAP: 10, EXP_BALANCE: 15,
     TOXIC_ORB: -50, FLAME_ORB: -50, IV_SCANNER: -10, CANDY_JAR: -10, BATON: -20,
@@ -2785,6 +2918,9 @@
     // v0.24.7 (log 16: gastou ₽2,9 mil em Hyper Potion antes do chefe selvagem da 110 e chegou sem dinheiro na 114/115):
     // gastar tudo em cura só antes das lutas fixas; onda terminada em 0 é chefe selvagem e depois dela o time é curado de graça
     const nextKey = KEY_WAVES.has(wave + 1) || (wave >= 100 && KEY_WAVES.has(wave + 2));
+    // v0.25 (cópia local, onda 50: Reshiram entrou no chefe com 68% da vida e ₽3,8 mil parados): a onda X0 é chefe ou
+    // líder e depois dela a cura é de graça, então o que não for gasto antes dela não ajuda em nada
+    const bossNext = wave % 10 === 9;
     const healFree = freeHealNext(wave);
     if (healFree && ctx.healFreeLogged !== wave) { ctx.healFreeLogged = wave; log(`Onda ${wave} terminou: o time é curado de graça na próxima; não compro cura nem revive.`); }
     // v0.24.15 (log 22: comprou 3 Revives por ₽10,5 mil nas ondas 105-106, a 111 curou todo mundo de graça e ele chegou
@@ -2794,15 +2930,16 @@
     // a onda terminada em 0 é chefe selvagem ou líder de ginásio, então a partir da X7 volta a comprar normalmente
     let keyBefore = healAt - wave <= 3; for (let w = wave + 1; w <= healAt; w++) if (KEY_WAVES.has(w)) keyBefore = true;
     const aliveN = party.filter(p => !p.isFainted()).length;
-    const coast = CONFIG.modoDeJogo === "classico" && !healFree && !keyBefore && aliveN >= 3 && healAt < 200;
+    const strongDown = party.slice().sort((a, b) => statSum(b) - statSum(a)).slice(0, 2).some(p => p.isFainted() || p.hp < p.getMaxHp() * 0.4);
+    const coast = CONFIG.modoDeJogo === "classico" && !healFree && !keyBefore && aliveN >= 3 && healAt < 200 && !strongDown && money < reviveCost * 6;
     if (coast && party.some(p => p.isFainted() || p.hp < p.getMaxHp() * 0.5) && ctx.coastLogged !== wave) { ctx.coastLogged = wave; log(`Onda ${wave}: a cura grátis vem depois da onda ${healAt} e não tem luta fixa antes; guardando dinheiro (${aliveN} de pé).`); }
     const fainted = !healFree && !coast && party.some(p => p.isFainted());
     // muito dinheiro sobrando (log 13/12: chegou na onda 195 com ₽75 mil parado): cura mais cedo e faz mais reroll
     const rich = money > Math.max(reviveCost, 500) * 10;
-    const hurt = !healFree && !coast && party.some(p => !p.isFainted() && p.hp < p.getMaxHp() * (nextKey || rich ? 0.8 : 0.5));
+    const hurt = !healFree && !coast && party.some(p => !p.isFainted() && p.hp < p.getMaxHp() * (nextKey || bossNext ? 0.85 : rich ? 0.8 : 0.5));
     const statused = !healFree && party.some(p => !p.isFainted() && p.status?.effect);
     let buy = null, why = "";
-    if (ctx.shopBuys < 4) {
+    if (ctx.shopBuys < (nextKey || bossNext ? 12 : 5)) {
       // Revive comum (metade da vida) custa bem menos; Max Revive só antes de luta importante ou com dinheiro sobrando
       // v0.22.4 (log 14/12, onda 109: comprou Max Revive e depois a recompensa grátis também era Max Revive):
       // se as recompensas já trazem revive pra todo mundo que caiu, não compra
@@ -2813,7 +2950,7 @@
       // poção: em onda comum guarda dinheiro pra um Revive; antes de luta importante gasta o que precisar
       if (!buy && hurt) {
         // a poção mais barata que cura quase tudo do mais machucado; senão a que mais cura
-        const keep = nextKey ? 0 : reserve;
+        const keep = nextKey || (bossNext && !KEY_WAVES.has(wave + 2)) ? 0 : reserve * (bossNext ? 0.5 : 1);
         const opts = items.filter(x => POTION_SPEC[x.id] && afford(x, keep)).map(x => ({ x, g: potionGain(x.id, party) })).filter(o => o.g >= 0.15);
         const worst = (() => { let w = 0; for (const p of party) if (!p.isFainted()) w = Math.max(w, 1 - p.hp / p.getMaxHp()); return w; })();
         const full = opts.filter(o => o.g >= worst * 0.8).sort((a, b) => a.x.cost - b.x.cost);
@@ -3020,6 +3157,9 @@
       if ((mode === 0 || mode === 2) && ctx.switchTarget >= 0 && list.includes(ctx.switchTarget)) {
         const t = ctx.switchTarget; ctx.switchTarget = -1;
         return [t, ...list.filter(i => i !== t)];
+      }
+      if (list.length > 1 && ctx.partyTried && !ctx.partyTried.size) {
+        try { const a = searchPick("party" + mode, { type: "switch", target: list[0] }, () => benchAlts(list, "switch")); if (a && list.includes(a.target)) return [a.target, ...list.filter(i => i !== a.target)]; } catch (e) { console.warn(e); }
       }
       return list;
     }
@@ -3302,19 +3442,23 @@
               return;
             }
             if (!S.retry || S.retry.w !== wv) S.retry = { w: wv, n: 0 };
-            let fbW = false; try { fbW = !!SCENE.gameMode?.isBattleClassicFinalBoss?.(wv); } catch {}
-            const maxTry = fbW ? Math.max(CONFIG.tentativasPorOnda, CONFIG.tentativasChefeFinal || 0) : CONFIG.tentativasPorOnda;
-            if (S.retry.n < maxTry) {
-              S.retry.n++;
-              // turno em que o primeiro caiu nesta tentativa (ou na luta original) vira a referência da próxima
-              S.retry.prevFaint = S.retry.cur || (S.lastFaint && S.lastFaint.w === wv ? S.lastFaint.t : 1); S.retry.cur = 0;
-              S.retry.prevFaint2 = S.retry.cur2 || (S.lastFaint2 && S.lastFaint2.w === wv ? S.lastFaint2.t : 1); S.retry.cur2 = 0;
-              persist();
-              log(`Time caiu na onda ${wv}; tentando a luta de novo (${S.retry.n}/${maxTry}).`);
+            const maxTry = searchMaxTries(wv);
+            const R = srch();
+            const won = R.pool.length && R.pool[0].sc >= 2;          // já venceu esta onda antes: não desiste, no fim repete a vitória
+            const stale = !won && R.n - R.bestN >= (wv >= 100 ? 25 : 12) && R.best < 0.5;       // 12 tentativas sem avançar e longe de vencer
+            if (won && !R.final && ++R.wins > winTries(wv)) {
+              searchFinal(); searchSave();
+              log(`Onda ${wv}: perdi refazendo a luta; repetindo a melhor vitória que achei.`);
+              ctx.retryAns = { w: wv, at: Date.now(), yes: true };
+              await press("ACTION");
+            } else if ((S.retry.n < maxTry && !stale) || won) {
+              S.retry.n++; persist();
+              const sc = searchNext(); searchSave();
+              log(`Time caiu na onda ${wv}; tentando a luta de novo (${S.retry.n}/${maxTry}). Venci ${Math.round(sc * 100)}% desta luta, melhor até agora ${won ? "já venci" : Math.round(R.best * 100) + "%"}.`);
               ctx.retryAns = { w: wv, at: Date.now(), yes: true };
               await press("ACTION");                // Sim
             } else {
-              log(`Onda ${wv}: já tentei ${maxTry} vezes; encerrando a run.`);
+              log(`Onda ${wv}: já tentei ${S.retry.n} vezes; encerrando a run.`);
               ctx.retryAns = { w: wv, at: Date.now(), yes: false };
               await press("DOWN"); await press("ACTION"); // Não
             }
@@ -3324,6 +3468,11 @@
             let t = -1, train = false;
             try { t = preSwitchTarget(ph.fieldIndex || 0); } catch (e) { console.warn(e); }
             if (t < 0) { try { t = trainTarget(ph.fieldIndex || 0); train = t >= 0; } catch (e) { console.warn(e); } }
+            try {
+              const fx = ph.fieldIndex || 0, nf = SCENE.currentBattle?.double ? 2 : 1;
+              const pk = searchPick("pre" + fx, { type: "pre", target: t }, () => benchAlts(SCENE.getPlayerParty().map((p, i) => i).filter(i => i >= nf && !SCENE.getPlayerParty()[i].isFainted()), "pre").concat([{ a: { type: "pre", target: -1, name: "ninguém" }, v: 0.6 }]));
+              if (pk && pk.target !== t) { t = pk.target; train = false; }
+            } catch (e) { console.warn(e); }
             if (t >= 0) {
               ctx.switchTarget = t;
               const pn = SCENE.getPlayerParty()[t]?.name, en = SCENE.getEnemyField().find(e => e && !e.isFainted())?.name;
@@ -3352,7 +3501,8 @@
           }
         }
         if (ctx.wave !== info()?.wave) { ctx.wave = info()?.wave; ctx.ballsThisWave = 0; ctx.statusTries = 0; ctx.delayed = {}; ctx.announced = false; ctx.unsafeLogged = false; ctx.catchLogged = false; ctx.riskyHits = 0; ctx.rareLogged = false; ctx.noBallLogged = false; ctx.hopelessLogged = false; ctx.leanLogged = false; ctx.fitLogged = false; ctx.stopCatchLogged = false; }
-        const plan = catchPlan();
+        const plan = srch().n > 0 ? null : catchPlan();             // numa nova tentativa o objetivo é só vencer
+        if (plan) { const R = srch(); if (!R.acts.length || R.acts[R.acts.length - 1].k !== "ball") R.acts.push({ k: "ball", a: null }); }
         await press("UP"); await press("RIGHT"); await press("LEFT"); // garante cursor em "Lutar"
         if (plan && !ctx.announced) { ctx.announced = true; log(ctx.catchFill ? `${plan.name} é forte e tem vaga no time: vou tentar capturar.` : `Pokémon novo: ${plan.name}! Vou tentar capturar.`); }
         if (plan && plan.type === "ball") {
@@ -3462,6 +3612,12 @@
         // nova tela de recompensas (onda nova): zera as tentativas
         { const w = info()?.wave || 0; if (ctx.rewardWave !== w) { ctx.rewardWave = w; ctx.rewardPicks = 0; ctx.shopTry = 0; ctx.shopCursor = 0; } }
 
+        if (sceneOK() && ctx.winWave !== (info()?.wave || 0)) {
+          ctx.winWave = info()?.wave || 0;
+          let again = false; try { again = costlyWin(ctx.winWave); } catch (e) { console.warn(e); }
+          if (again && load("sr", null)?.n !== srch().n) { again = false; log("Não consegui guardar a busca; fico com esta vitória."); }   // sem isso repetiria pra sempre
+          if (again) { persist(); await sleep(1500); location.reload(); await sleep(60000); return; }
+        }
         if (sceneOK() && CONFIG.redistribuirItens) { try { rebalanceItems(); } catch (e) { console.warn(e); } }
         if (sceneOK() && CONFIG.comprarNaLoja && ctx.shopTry === 0) {
           let did = false;

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.25.0
+// @version      0.25.1
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -130,7 +130,7 @@
 
   // ---------------- estado persistente ----------------
   // v0.24.3 (Leo pediu): versão no painel. Lê do Tampermonkey; se não der, usa a escrita aqui (manter igual ao @version).
-  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.25.0"; })();
+  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.25.1"; })();
   const LS = "farmbot_v1_";
   const load = (k, d) => { try { const v = localStorage.getItem(LS + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
   const save = (k, v) => localStorage.setItem(LS + k, JSON.stringify(v));
@@ -2968,6 +2968,7 @@
       ctx.shopBuys++;
       ctx.lastRewardId = buy.id; ctx.lastRewardType = null;
       log(`Comprando ${buy.id} por ₽${buy.cost} (${why}). Dinheiro: ₽${money}.`);
+      if (h.rowCursor === 0 && h.cursor === 3) h.setCursor(0);
       h.setRowCursor(buy.row); h.setCursor(buy.c);
       await sleep(250);
       await press("ACTION");
@@ -2997,6 +2998,10 @@
           h.setRowCursor(0); h.setCursor(3);
           await sleep(250);
           await press("ACTION");
+          await sleep(150);
+          // v0.25.1: do botão da trava (cursor 3) direto pras recompensas o jogo calcula uma posição que não existe (ex.: 8 de 6),
+          // e escolher ali congela a tela pra sempre, até depois de recarregar
+          try { const h2 = SCENE.ui.getHandler(); if (h2 === h && h.rowCursor === 0 && h.cursor === 3) h.setCursor(0); } catch {}
           return true;
         }
       }
@@ -3649,7 +3654,7 @@
           }
           try {
             const h = SCENE.ui.getHandler();
-            if (typeof h.setRowCursor === "function") { h.setRowCursor(1); h.setCursor(t); ctx.shopCursor = t; }
+            if (typeof h.setRowCursor === "function") { if (h.rowCursor === 0 && h.cursor === 3) h.setCursor(0); h.setRowCursor(1); h.setCursor(t); ctx.shopCursor = t; }
             else if (typeof h.cursor === "number") ctx.shopCursor = h.cursor;
           } catch {}
         }

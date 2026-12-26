@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.24.17
+// @version      0.24.18
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -129,7 +129,7 @@
 
   // ---------------- estado persistente ----------------
   // v0.24.3 (Leo pediu): versão no painel. Lê do Tampermonkey; se não der, usa a escrita aqui (manter igual ao @version).
-  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.17"; })();
+  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.18"; })();
   const LS = "farmbot_v1_";
   const load = (k, d) => { try { const v = localStorage.getItem(LS + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
   const save = (k, v) => localStorage.setItem(LS + k, JSON.stringify(v));
@@ -888,7 +888,7 @@
       const rnd = Math.random();
       let plan = planTeam(ownedIds(), budget, rnd);
       if (!plan) { stopBot("Não consegui escolher um time. Grave o time (botão 'Gravar time')."); return; }
-      if (CONFIG.gastarDoces) { await spendCandies(h, plan.team.map(x => x.id)); plan = planTeam(ownedIds(), budget, rnd) || plan; }
+      if (CONFIG.gastarDoces) { try { await spendCandies(h, plan.team.map(x => x.id)); } catch (e) { log(`Doces: parei de gastar (${e && e.message || e}).`); try { await waitMode(m => m === "STARTER_SELECT", 3000); } catch {} } plan = planTeam(ownedIds(), budget, rnd) || plan; }
       // limpa o time que já estiver montado
       try { while ((h.partyStarterIds || []).length) { h.popPartyStarter(h.partyStarterIds.length - 1); await sleep(150); } } catch {}
       const names = [];
@@ -992,13 +992,27 @@
   }
   // O simulador do jogo usa sempre o dano MÁXIMO (rolagem 100%); o dano real varia de 85% a 100%.
   // Nosso golpe: conta com ~90% (não acha que "mata em 1" quando depende de sorte). Golpe do inimigo: conta com 100% (pior caso).
+  // v0.24.18 (log 23: Moonblast "~478, mata em 1" no Haxorus chefe da onda 140 tirou só 70): o jogo corta o dano no fim
+  // da barra atual do chefe (calculateBossSegmentDamage em utils/damage.ts); só passa barras extras com dano >= barra x 2^n.
+  function bossCap(e, dmg) {
+    try {
+      if (!dmg || !e.bossSegments || !e.isBoss?.() || e.isPlayer?.()) return dmg;
+      const segHp = e.getMaxHp() / e.bossSegments, idx = e.bossSegmentIndex ?? (Math.ceil(e.hp / segHp) - 1);
+      if (idx <= 0) return dmg;
+      const minSeg = SCENE.currentBattle?.isClassicFinalBoss && !e.formIndex ? 1 : 0;
+      const thr = segHp * idx, left = dmg - (e.hp - Math.round(thr));
+      if (left <= 0) return dmg;
+      const by = Math.min(Math.max(Math.floor(Math.log2(left / segHp)), 0), idx - minSeg);
+      return Math.max(1, Math.floor(e.hp - thr + segHp * by));
+    } catch { return dmg; }
+  }
   function simDamage(e, pokemon, mv, roll) {
     // golpe de crítico garantido (Flower Trick, Wicked Blow, Surging Strikes...): simula já com crítico
     let crit = false; try { crit = !!mv.hasAttr && mv.hasAttr("CritOnlyAttr"); } catch {}
     if (roll === undefined) { let pl = false; try { pl = !!(e.isPlayer && e.isPlayer()); } catch {} roll = pl ? 1 : 0.9; }
     // v0.22.5: Fissure/Sheer Cold/Guillotine/Horn Drill falham contra chefe (isBossImmune) e contra nível maior (log 15/12: Fissure no Eternatus)
     try { if (mv.hasAttr && mv.hasAttr("OneHitKOAttr") && (e.isBoss?.() || (e.level || 0) > (pokemon.level || 0))) return 0; } catch {}
-    try { const r = e.getAttackDamage({ source: pokemon, move: mv, simulated: true, isCritical: crit }); return r && !r.cancelled ? Math.floor((r.damage || 0) * roll) * hitsOf(pokemon, mv) : 0; } catch { return null; }
+    try { const r = e.getAttackDamage({ source: pokemon, move: mv, simulated: true, isCritical: crit }); return r && !r.cancelled ? bossCap(e, Math.floor((r.damage || 0) * roll) * hitsOf(pokemon, mv)) : 0; } catch { return null; }
   }
   // Efeito extra do golpe (lido dos atributos do próprio golpe, vale pra golpes exclusivos também):
   // chance de status/flinch, dreno de vida, recuo, crítico alto, golpes que se sacrificam, ataque atrasado...
@@ -1245,6 +1259,12 @@
       let r = -1; try { r = releaseTarget(); } finally { ctx.catchTarget = old; }
       return r >= 0 ? { ok: true, why: `substitui ${party[r].name}` } : { ok: false, why: "time cheio e nenhuma troca melhora o time" };
     }
+    // v0.24.18 (Leo: "a sorte ajuda muito durante a run"): shiny com vaga entra pela sorte, mesmo fraco ou repetido
+    let eLuck = 0; try { eLuck = e.isShiny?.() ? (e.getLuck ? e.getLuck() : (e.variant || 0) + 1) : 0; } catch {}
+    if (eLuck > 0) return { ok: true, why: `shiny: +${eLuck} de sorte pro time` };
+    // v0.24.18 (log 23: pegou um 2º Liepard na onda 41 com a nota média caindo 631 → 601): espécie repetida não entra
+    const sid = x => { try { return x.species?.getRootSpeciesId?.() ?? x.species?.speciesId; } catch { return undefined; } };
+    if (sid(e) !== undefined && party.some(p => sid(p) === sid(e))) return { ok: false, why: "já tem essa espécie no time" };
     if (owned && (!CONFIG.completarTime || wave < CONFIG.timeEnxutoAteOnda)) return { ok: false, why: "já temos e o time ainda está na fase enxuta" };
     // v0.24.11 (log 18: duas runs inteiras com 2-3 Pokémon, recusou 66 capturas por "fraco"): o selvagem vem 8-10
     // níveis abaixo, então comparar os status atuais sempre perdia. Agora compara como se estivessem no mesmo nível.
@@ -2770,7 +2790,9 @@
     // v0.24.15 (log 22: comprou 3 Revives por ₽10,5 mil nas ondas 105-106, a 111 curou todo mundo de graça e ele chegou
     // na 114/115 com ₽400 e ₽5): se a cura grátis vem antes da próxima luta fixa e ainda há 3+ de pé, não gasta com cura
     const healAt = Math.floor(wave / 10) * 10 + 10;
-    let keyBefore = false; for (let w = wave + 1; w <= healAt; w++) if (KEY_WAVES.has(w)) keyBefore = true;
+    // v0.24.18 (log 23: guardou ₽23 mil nas ondas 116-119 e chegou na Misty da 120 com 1 desmaiado e o resto pela metade):
+    // a onda terminada em 0 é chefe selvagem ou líder de ginásio, então a partir da X7 volta a comprar normalmente
+    let keyBefore = healAt - wave <= 3; for (let w = wave + 1; w <= healAt; w++) if (KEY_WAVES.has(w)) keyBefore = true;
     const aliveN = party.filter(p => !p.isFainted()).length;
     const coast = CONFIG.modoDeJogo === "classico" && !healFree && !keyBefore && aliveN >= 3 && healAt < 200;
     if (coast && party.some(p => p.isFainted() || p.hp < p.getMaxHp() * 0.5) && ctx.coastLogged !== wave) { ctx.coastLogged = wave; log(`Onda ${wave}: a cura grátis vem depois da onda ${healAt} e não tem luta fixa antes; guardando dinheiro (${aliveN} de pé).`); }

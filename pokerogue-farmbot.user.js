@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.24.14
+// @version      0.24.15
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -127,7 +127,7 @@
 
   // ---------------- estado persistente ----------------
   // v0.24.3 (Leo pediu): versão no painel. Lê do Tampermonkey; se não der, usa a escrita aqui (manter igual ao @version).
-  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.14"; })();
+  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.24.15"; })();
   const LS = "farmbot_v1_";
   const load = (k, d) => { try { const v = localStorage.getItem(LS + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
   const save = (k, v) => localStorage.setItem(LS + k, JSON.stringify(v));
@@ -2724,10 +2724,17 @@
     const nextKey = KEY_WAVES.has(wave + 1) || (wave >= 100 && KEY_WAVES.has(wave + 2));
     const healFree = freeHealNext(wave);
     if (healFree && ctx.healFreeLogged !== wave) { ctx.healFreeLogged = wave; log(`Onda ${wave} terminou: o time é curado de graça na próxima; não compro cura nem revive.`); }
-    const fainted = !healFree && party.some(p => p.isFainted());
+    // v0.24.15 (log 22: comprou 3 Revives por ₽10,5 mil nas ondas 105-106, a 111 curou todo mundo de graça e ele chegou
+    // na 114/115 com ₽400 e ₽5): se a cura grátis vem antes da próxima luta fixa e ainda há 3+ de pé, não gasta com cura
+    const healAt = Math.floor(wave / 10) * 10 + 10;
+    let keyBefore = false; for (let w = wave + 1; w <= healAt; w++) if (KEY_WAVES.has(w)) keyBefore = true;
+    const aliveN = party.filter(p => !p.isFainted()).length;
+    const coast = CONFIG.modoDeJogo === "classico" && !healFree && !keyBefore && aliveN >= 3 && healAt < 200;
+    if (coast && party.some(p => p.isFainted() || p.hp < p.getMaxHp() * 0.5) && ctx.coastLogged !== wave) { ctx.coastLogged = wave; log(`Onda ${wave}: a cura grátis vem depois da onda ${healAt} e não tem luta fixa antes; guardando dinheiro (${aliveN} de pé).`); }
+    const fainted = !healFree && !coast && party.some(p => p.isFainted());
     // muito dinheiro sobrando (log 13/12: chegou na onda 195 com ₽75 mil parado): cura mais cedo e faz mais reroll
     const rich = money > Math.max(reviveCost, 500) * 10;
-    const hurt = !healFree && party.some(p => !p.isFainted() && p.hp < p.getMaxHp() * (nextKey || rich ? 0.8 : 0.5));
+    const hurt = !healFree && !coast && party.some(p => !p.isFainted() && p.hp < p.getMaxHp() * (nextKey || rich ? 0.8 : 0.5));
     const statused = !healFree && party.some(p => !p.isFainted() && p.status?.effect);
     let buy = null, why = "";
     if (ctx.shopBuys < 4) {
@@ -3577,8 +3584,16 @@
 
   // ---------------- loop principal ----------------
   let lastMode = "";
+  // v0.24.15: vigia de fora do loop. Se o loop parar de rodar (alguma espera que nunca termina), recarrega a página.
+  setInterval(() => {
+    try {
+      if (!S.running || document.hidden || !ctx.loopTickAt) return;
+      if (Date.now() - ctx.loopTickAt > 10 * 60000) { log("O bot parou de responder há 10 min; recarregando a página."); location.reload(); }
+    } catch {}
+  }, 60000);
   async function loop() {
     while (true) {
+      ctx.loopTickAt = Date.now();
       await sleep(rand(CONFIG.atrasoMinMs, CONFIG.atrasoMaxMs));
       if (Math.random() < 0.02) await sleep(rand(2000, 6000)); // "distração" humana
       const now = Date.now();
@@ -3588,7 +3603,13 @@
       if (!S.running) { try { watchManual(); } catch (err) { console.warn(err); } idle(); continue; }
       ctx.man = null;                                    // bot jogando: a próxima pausa começa do zero
       if (ctx.busy) { idle(); continue; }
-      if (document.hidden) { idle(); continue; }
+      if (document.hidden) {
+        // v0.24.15 (log 22: 9 horas sem nenhuma linha no log): aba escondida = o jogo pausa; agora fica anotado
+        if (!ctx.hiddenSince) ctx.hiddenSince = now;
+        else if (now - ctx.hiddenSince > 5 * 60000 && !ctx.hiddenLogged) { ctx.hiddenLogged = true; log("A aba do jogo está escondida há 5 min (janela minimizada, coberta ou tela bloqueada): o jogo fica pausado até ela aparecer."); }
+        idle(); continue;
+      }
+      if (ctx.hiddenSince) { if (ctx.hiddenLogged) log(`A aba voltou a aparecer depois de ${Math.round((now - ctx.hiddenSince) / 60000)} min escondida.`); ctx.hiddenSince = 0; ctx.hiddenLogged = false; }
 
       if (S.breakEndsAt) {
         if (now < S.breakEndsAt) { idle(); continue; }

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.25.4
+// @version      0.25.5
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -56,6 +56,7 @@
     slotDeSave: 4,
     // Antes de montar o time, gasta doces: passiva > redução de custo (até o máximo) > ovos
     gastarDoces: true,
+    parceirosProvados: [653],  // v0.25.5: iniciais que ganharam muito mais no laboratório (653 = Fennekin); o resto do time continua variando
     variarTime: true,          // v0.22.6: cada run sorteia um time entre os de nota até 10% abaixo do melhor
     // Com "Habilitar Novas Tentativas" ligado no jogo: quantas vezes repetir a mesma onda quando o time cai (0 = nunca)
     tentativasPorOnda: 60,
@@ -131,7 +132,7 @@
 
   // ---------------- estado persistente ----------------
   // v0.24.3 (Leo pediu): versão no painel. Lê do Tampermonkey; se não der, usa a escrita aqui (manter igual ao @version).
-  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.25.4"; })();
+  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.25.5"; })();
   const LS = "farmbot_v1_";
   const load = (k, d) => { try { const v = localStorage.getItem(LS + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
   const save = (k, v) => localStorage.setItem(LS + k, JSON.stringify(v));
@@ -722,6 +723,8 @@
       v += Math.min(14, team.reduce((a, x) => a + x.luck, 0)) * CONFIG.sorteNoTimeInicial;   // sorte = recompensas melhores a run toda
       v += team.reduce((a, x) => a + (x.inv || 0), 0);
       v += 600 * (synergy(team, new Set(team.flatMap(x => x.types.concat(x.egg)))) - 1);       // v0.25: o conjunto, não só cada um
+      // v0.25.5: em 104 runs completas no laboratório, times com Fennekin ganharam 26 de 51 e os outros 6 de 53
+      if (team.some(x => CONFIG.parceirosProvados.includes(x.id))) v *= 1.3;
       return v;
     };
     let best = null;

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.25.5
+// @version      0.25.6
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -60,7 +60,9 @@
     variarTime: true,          // v0.22.6: cada run sorteia um time entre os de nota até 10% abaixo do melhor
     // Com "Habilitar Novas Tentativas" ligado no jogo: quantas vezes repetir a mesma onda quando o time cai (0 = nunca)
     tentativasPorOnda: 60,
-    maxResetsPorLuta: 5,        // v0.25.4 (Leo, 27/12): teto TOTAL por luta, em qualquer onda (derrotas + vitórias caras refeitas + repetir a melhor)
+    maxResetsPorLuta: 5,        // v0.25.4 (Leo, 27/12): teto TOTAL por luta (derrotas + vitórias caras refeitas + repetir a melhor), até a onda ondaResetsTarde
+    maxResetsTarde: 20,         // v0.25.6 (Leo, 27/12): o mesmo teto depois da onda ondaResetsTarde, onde perder joga fora uma run longa
+    ondaResetsTarde: 110,
     refazerVitoriaCara: 8,      // v0.25: venceu perdendo 2+ Pokémon sem dinheiro pra reviver: refaz a luta até N vezes (0 desliga; metade antes da onda 100, o dobro da 160 em diante)
     tentativasChefeFinal: 60,   // v0.24.9: na onda 200 desistir joga a run inteira fora; tenta mais vezes
 
@@ -132,7 +134,7 @@
 
   // ---------------- estado persistente ----------------
   // v0.24.3 (Leo pediu): versão no painel. Lê do Tampermonkey; se não der, usa a escrita aqui (manter igual ao @version).
-  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.25.5"; })();
+  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.25.6"; })();
   const LS = "farmbot_v1_";
   const load = (k, d) => { try { const v = localStorage.getItem(LS + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
   const save = (k, v) => localStorage.setItem(LS + k, JSON.stringify(v));
@@ -1726,16 +1728,17 @@
     const f = L => { let h = 0, m = 0; for (const p of L) if (p) { h += Math.max(0, p.hp); m += p.getMaxHp(); } return m ? h / m : 0; };
     return f(SCENE.getPlayerParty()) - f(SCENE.getEnemyParty());
   }
+  const maxResets = wv => wv > CONFIG.ondaResetsTarde ? CONFIG.maxResetsTarde : CONFIG.maxResetsPorLuta;
   function searchMaxTries(wv) {
     let fb = false; try { fb = !!SCENE.gameMode?.isBattleClassicFinalBoss?.(wv); } catch {}
     const n = fb ? Math.round((CONFIG.tentativasChefeFinal || 0) * 2.5)
       : wv >= 100 ? Math.round(CONFIG.tentativasPorOnda * 2.5) : Math.min(CONFIG.tentativasPorOnda, wv >= 40 ? 25 : 8);
-    return Math.min(n, CONFIG.maxResetsPorLuta);
+    return Math.min(n, maxResets(wv));
   }
   // v0.25.4: quantas vezes esta luta já recomeçou, por derrota ou por vitória cara (S.retry cobre a busca que não foi salva)
   const resetsUsed = wv => Math.max(srch().n, S.retry && S.retry.w === wv ? S.retry.n : 0);
   // Depois de vencer uma vez, os 2 últimos recomeços ficam guardados pra repetir a melhor vitória (o 2º é pra se a repetição sair diferente)
-  const canExplore = wv => resetsUsed(wv) < CONFIG.maxResetsPorLuta - 2;
+  const canExplore = wv => resetsUsed(wv) < maxResets(wv) - 2;
   // Guarda a busca fora da memória (só os campos simples das jogadas), pra continuar depois de recarregar a página
   function searchSave() {
     const R = srch();
@@ -1768,7 +1771,7 @@
     const down = party.filter(p => p.isFainted()).length, lost = down - (ws ? ws.down : 0);
     // 1 desmaiado que dá pra pagar o Revive não justifica refazer; 2 ou mais, só se sobrar bastante dinheiro
     const rc = Math.max(1, shopReviveCost()), money = SCENE.money || 0, canPay = money >= rc * 6 ? 2 : money >= rc * 1.3 ? 1 : 0;
-    const q = winQuality(), sc = 2 + q, max = Math.min(winTries(wave), CONFIG.maxResetsPorLuta - 2);
+    const q = winQuality(), sc = 2 + q, max = Math.min(winTries(wave), maxResets(wave) - 2);
     // da onda 140 em diante, sair vivo mas com pouca vida e sem dinheiro pra curar também conta como vitória cara
     const worn = wave >= 140 && ws && q < 0.72 && ws.hp - party.reduce((a, p) => a + p.hp, 0) / Math.max(1, party.reduce((a, p) => a + p.getMaxHp(), 0)) > 0.2 && money < rc * 3;
     if (lost <= canPay && !worn && !R.wins) return false;
@@ -1780,7 +1783,7 @@
       log(`Venci a onda ${wave}, mas saiu caro: perdi ${lost} Pokémon (${down} desmaiados, ₽${SCENE.money || 0}). Refazendo a luta pra vencer melhor (${n}/${max}). Time com ${Math.round(q * 100)}%, melhor até agora ${Math.round((R.pool[0].sc - 2) * 100)}%.`);
       return true;
     }
-    if (best > sc + 0.03 && resetsUsed(wave) < CONFIG.maxResetsPorLuta) { searchFinal(); searchSave(); log(`Onda ${wave}: repetindo a melhor vitória que achei (time com ${Math.round((best - 2) * 100)}%).`); return true; }
+    if (best > sc + 0.03 && resetsUsed(wave) < maxResets(wave)) { searchFinal(); searchSave(); log(`Onda ${wave}: repetindo a melhor vitória que achei (time com ${Math.round((best - 2) * 100)}%).`); return true; }
     if (R.wins) log(`Onda ${wave}: fico com esta vitória (time com ${Math.round(q * 100)}%).`);
     return false;
   }
@@ -1788,21 +1791,21 @@
   function retryAfterLoss(wv) {
     const maxTry = searchMaxTries(wv), R = srch(), used = resetsUsed(wv);
     const hasWin = () => R.pool.length > 0 && R.pool[0].sc >= 2;     // já venceu esta onda antes: no fim repete a vitória
-    if (used < CONFIG.maxResetsPorLuta && hasWin()) {
+    if (used < maxResets(wv) && hasWin()) {
       if (R.final && !canExplore(wv)) { R.final = false; R.pool.shift(); }   // a repetição saiu diferente e perdeu: tenta a vitória seguinte
       if (hasWin() && !R.final && (!canExplore(wv) || ++R.wins > winTries(wv))) {
         S.retry.n = used + 1; persist();
         searchFinal(); searchSave();
-        log(`Onda ${wv}: perdi refazendo a luta; repetindo a melhor vitória que achei (${used + 1}/${CONFIG.maxResetsPorLuta}).`);
+        log(`Onda ${wv}: perdi refazendo a luta; repetindo a melhor vitória que achei (${used + 1}/${maxResets(wv)}).`);
         return true;
       }
     }
     const won = hasWin();
     const stale = !won && R.n - R.bestN >= (wv >= 100 ? 25 : 12) && R.best < 0.5 && (wv < 100 || (R.rs || 0) >= 2);   // muito tempo sem avançar e longe de vencer
-    if (used < CONFIG.maxResetsPorLuta && ((used < maxTry && !stale) || won)) {
+    if (used < maxResets(wv) && ((used < maxTry && !stale) || won)) {
       S.retry.n = used + 1; persist();
       const sc = searchNext(); searchSave();
-      log(`Time caiu na onda ${wv}; tentando a luta de novo (${used + 1}/${won ? CONFIG.maxResetsPorLuta : maxTry}). Venci ${Math.round(sc * 100)}% desta luta, melhor até agora ${won ? "já venci" : Math.round(R.best * 100) + "%"}.`);
+      log(`Time caiu na onda ${wv}; tentando a luta de novo (${used + 1}/${won ? maxResets(wv) : maxTry}). Venci ${Math.round(sc * 100)}% desta luta, melhor até agora ${won ? "já venci" : Math.round(R.best * 100) + "%"}.`);
       return true;
     }
     log(`Onda ${wv}: já tentei ${used} vezes; encerrando a run.`);

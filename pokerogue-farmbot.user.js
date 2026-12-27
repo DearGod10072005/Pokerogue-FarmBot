@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.25.6
+// @version      0.26.0
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -63,6 +63,7 @@
     maxResetsPorLuta: 5,        // v0.25.4 (Leo, 27/12): teto TOTAL por luta (derrotas + vitórias caras refeitas + repetir a melhor), até a onda ondaResetsTarde
     maxResetsTarde: 20,         // v0.25.6 (Leo, 27/12): o mesmo teto depois da onda ondaResetsTarde, onde perder joga fora uma run longa
     ondaResetsTarde: 110,
+    planoDeTime: true,          // v0.26: em luta 1x1 contra treinador ou chefe, simula a luta inteira (time contra time) antes de trocar ou escolher quem entra
     refazerVitoriaCara: 8,      // v0.25: venceu perdendo 2+ Pokémon sem dinheiro pra reviver: refaz a luta até N vezes (0 desliga; metade antes da onda 100, o dobro da 160 em diante)
     tentativasChefeFinal: 60,   // v0.24.9: na onda 200 desistir joga a run inteira fora; tenta mais vezes
 
@@ -134,7 +135,7 @@
 
   // ---------------- estado persistente ----------------
   // v0.24.3 (Leo pediu): versão no painel. Lê do Tampermonkey; se não der, usa a escrita aqui (manter igual ao @version).
-  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.25.6"; })();
+  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.26.0"; })();
   const LS = "farmbot_v1_";
   const load = (k, d) => { try { const v = localStorage.getItem(LS + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
   const save = (k, v) => localStorage.setItem(LS + k, JSON.stringify(v));
@@ -1973,6 +1974,99 @@
     return null;                                                // sem opção melhor: ataca normal
   }
 
+  // ---------------- v0.26: plano da luta inteira (time contra time) ----------------
+  // No laboratório, mudar uma jogada pra uma troca virou lutas perdidas 2x mais que mudar o golpe: o bot trocava pouco e
+  // olhava só o confronto do momento. Aqui a luta é simulada até o fim, com o dano de todos contra todos, e cada opção
+  // (ficar ou trocar por cada reserva) recebe a nota do melhor final que alcança: 1 + estado do time se vence,
+  // ou a parte da luta vencida se perde. Só ataque e troca; buffs e status ficam com as regras de battlePlanCore.
+  function teamMatrix(P, Q) {
+    const stg = (p, mv) => { try { const s = p.getStatStage(mv.category === 0 ? 1 : 3); return s >= 0 ? 2 / (2 + s) : (2 - s) / 2; } catch { return 1; } };
+    const off = p => !(p.isOnField && p.isOnField());
+    const D = P.map(p => Q.map(e => {
+      let d = 0, m = null;
+      for (const pm of p.getMoveset()) {
+        const mv = pm?.getMove(); if (!mv || mv.category === 2 || banned(mv)) continue;
+        try { if (!pm.isUsable(p, false, true)[0]) continue; } catch {}
+        const x = moveValue(p, e, mv).dmg * (mv.accuracy > 0 ? mv.accuracy / 100 : 1);
+        if (x > d) { d = x; m = mv; }
+      }
+      return { d, back: m && !off(p) ? stg(p, m) : 1, pr: m ? prioOf(p, m) : 0 };   // back: dano se sair e voltar (os estágios zeram)
+    }));
+    const E = Q.map(e => P.map(p => {
+      const dist = enemyMoveDist(e, p); let exp = 0, max = 0;
+      for (const c of dist) { const d = c.d * (c.mv.accuracy > 0 ? c.mv.accuracy / 100 : 1); exp += c.p * d; max = Math.max(max, d); }
+      const top = dist.slice().sort((a, b) => b.p - a.p)[0];
+      return { d: dist.length ? 0.6 * exp + 0.4 * max : threatOf(e, p), dist, pr: top?.mv ? prioOf(e, top.mv) : 0 };
+    }));
+    // golpe escolhido contra quem estava em campo (a), acertando quem entra (k). Usa todos os golpes prováveis: contar só o
+    // mais provável fazia a troca parecer de graça quando ele era Roost ou outro golpe de status
+    const memo = {};
+    const entry = (j, a, k) => memo[`${j}:${a}:${k}`] ??= (() => {
+      let exp = 0, max = 0;
+      for (const c of E[j][a].dist) { if (c.p < 0.05 || c.mv.category === 2) continue; const d = (simDamage(P[k], Q[j], c.mv) || 0) * (c.mv.accuracy > 0 ? c.mv.accuracy / 100 : 1); exp += c.p * d; max = Math.max(max, d); }
+      return 0.6 * exp + 0.4 * max;
+    })();
+    return { D, E, entry, fast: P.map(p => Q.map(e => outspeeds(p, e))), hz: P.map(p => hazardDamage(p)) };
+  }
+  // me = quem está em campo (-1: vaga aberta, alguém vai entrar de graça). Devolve a nota de cada opção: "stay" ou o índice no time.
+  function teamPlan(meIdx) {
+    const party = SCENE.getPlayerParty(), e0 = SCENE.getEnemyField().find(x => x && !x.isFainted());
+    const Pi = party.map((p, i) => i).filter(i => party[i] && (i === meIdx || !party[i].isFainted()));
+    const P = Pi.map(i => party[i]), Q = SCENE.getEnemyParty().filter(x => x && !x.isFainted());
+    const j0 = Q.indexOf(e0), a0 = Pi.indexOf(meIdx);
+    if (j0 < 0 || !P.length) return null;
+    const M = withTera(e0, () => teamMatrix(P, Q));
+    const wP = P.map(p => statSum(p)), W = party.reduce((s, p) => s + statSum(p), 0), mP = P.map(p => p.getMaxHp()), mQ = Q.map(q => q.getMaxHp()), HQ = SCENE.getEnemyParty().reduce((s, q) => s + (q ? q.getMaxHp() : 0), 0);
+    const nota = s => {
+      const left = s.q.reduce((x, h) => x + Math.max(0, h), 0);
+      const nosso = s.p.reduce((x, h, i) => x + (h > 0 ? wP[i] * (0.6 + 0.4 * h / mP[i]) : 0), 0) / W;
+      return left <= 0 ? 1 + nosso : 1 - left / HQ - (nosso > 0 ? 0 : 0.2);
+    };
+    const guia = s => nosso(s) - s.q.reduce((x, h, j) => x + (h > 0 ? 0.6 + 0.4 * h / mQ[j] : 0), 0) / Q.length;
+    const nosso = s => s.p.reduce((x, h, i) => x + (h > 0 ? 0.6 + 0.4 * h / mP[i] : 0), 0) / P.length;
+    const nextEnemy = s => {                                        // quem o treinador manda: melhor confronto contra quem está em campo
+      let b = -1, bv = -1e9;
+      s.q.forEach((h, j) => { if (h <= 0) return; const v = M.E[j][s.a].d / mP[s.a] - M.D[s.a][j].d / h; if (v > bv) { bv = v; b = j; } });
+      return b;
+    };
+    const dmgOf = (s, a, j) => M.D[a][j].d * (s.out & (1 << a) ? M.D[a][j].back : 1);
+    const enter = (s, k) => { const p = s.p.slice(); p[k] -= M.hz[k]; return { ...s, p, a: k }; };
+    const sw = (s, k) => { const n = enter(s, k); n.out = s.out | (1 << s.a); n.p[k] -= M.entry(s.j, s.a, k); return n; };
+    const hit = s => {
+      const n = { ...s, p: s.p.slice(), q: s.q.slice() }, a = s.a, j = s.j, d = dmgOf(s, a, j), th = M.E[j][a].d;
+      const pa = M.D[a][j].pr, pb = M.E[j][a].pr, first = pa !== pb ? pa > pb : M.fast[a][j];
+      if (first) { n.q[j] -= d; if (n.q[j] > 0) n.p[a] -= th; } else { n.p[a] -= th; if (n.p[a] > 0) n.q[j] -= d; }
+      if (n.q[j] <= 0 && n.p[a] > 0) n.j = nextEnemy(n);
+      return n;
+    };
+    const moves = s => {
+      const L = [], livre = s.a < 0 || s.p[s.a] <= 0;
+      if (!livre) L.push(hit(s));
+      s.p.forEach((h, k) => { if (h > 0 && k !== s.a) L.push(livre ? enter(s, k) : sw(s, k)); });
+      if (livre) for (const n of L) if (n.q[n.j] <= 0) n.j = nextEnemy(n);
+      return L;
+    };
+    const fim = s => s.j < 0 || s.q.every(h => h <= 0) || s.p.every(h => h <= 0);
+    const solve = s0 => {
+      let beam = [s0], best = -9;
+      for (let t = 0; t < 45 && beam.length; t++) {
+        const nx = new Map();
+        for (const s of beam) {
+          if (fim(s)) { best = Math.max(best, nota(s)); continue; }
+          for (const n of moves(s)) { const k = `${n.a}|${n.j}|${n.p.map(h => Math.max(0, Math.round(h / 8)))}|${n.q.map(h => Math.max(0, Math.round(h / 8)))}`; if (!nx.has(k)) nx.set(k, n); }
+        }
+        beam = [...nx.values()].map(s => [guia(s), s]).sort((x, y) => y[0] - x[0]).slice(0, 24).map(x => x[1]);
+      }
+      for (const s of beam) best = Math.max(best, nota(s));
+      return best;
+    };
+    const s0 = { a: a0, j: j0, p: P.map(p => p.hp), q: Q.map(q => q.hp), out: 0 }, R = {};
+    if (a0 >= 0) R.stay = solve(hit(s0));
+    P.forEach((p, k) => { if (k !== a0 && p.hp > 0) R[Pi[k]] = solve(a0 >= 0 ? sw(s0, k) : enter(s0, k)); });
+    return R;
+  }
+  const teamPlanOn = () => { const b = SCENE.currentBattle; return CONFIG.planoDeTime && b && !b.double && (!!b.trainer || !!SCENE.getEnemyField()[0]?.isBoss?.()) && !eternaPhase(SCENE.getEnemyField()[0]); };
+
   function battlePlanCore() {
     if (!sceneOK() || SCENE.currentBattle?.double) return null;
     const me = SCENE.getPlayerField()[0];
@@ -2067,7 +2161,18 @@
         }
       } catch (err) { console.warn(err); }
     }
-    if (!sacrifice && !winning && (tDie <= 1 || (regen && tDie <= 2)) && ctx.swCount < maxSw) {
+    let plano = null;
+    if (teamPlanOn() && !me.isTrapped?.()) { try { plano = teamPlan(0); } catch (err) { console.warn("plano", err); } }
+    if (plano) {
+      const k = Object.keys(plano).filter(x => x !== "stay").sort((x, y) => plano[y] - plano[x])[0];
+      // cada troca na mesma onda exige uma vantagem maior, pra não ficar no vai e volta
+      if (k !== undefined && ctx.swCount < 8 && plano[k] > plano.stay + 0.04 + 0.02 * ctx.swCount) {
+        ctx.swCount++;
+        const nm = SCENE.getPlayerParty()[k].name, pc = v => v >= 1 ? `vence com ${Math.round((v - 1) * 100)}% do time` : `perde com ${Math.round(Math.max(0, v) * 100)}% da luta feita`;
+        return { type: "switch", target: +k, why: `Plano: ${me.name} contra ${e.name} ${pc(plano.stay)}; com ${nm} ${pc(plano[k])}. Trocando.` };
+      }
+    }
+    if (!plano && !sacrifice && !winning && (tDie <= 1 || (regen && tDie <= 2)) && ctx.swCount < maxSw) {
       let cand = null;
       SCENE.getPlayerParty().forEach((p, i) => {
         if (i === 0 || p.isFainted()) return;
@@ -3214,6 +3319,9 @@
           const rv = alt ? reserveValue(party[i], party) : 0;
           if (rv > 0) { sc[i] -= 8 * rv; log(`Guardando ${party[i].name} pro resto do time do treinador.`); }
         }
+      }
+      if (mode === 1 && teamPlanOn() && Object.keys(sc).length >= 2) {
+        try { const R = teamPlan(-1); if (R) for (const i in sc) if (R[i] !== undefined) sc[i] = 1e4 + R[i] * 1000 + sc[i] / 1000; } catch (e) { console.warn("plano", e); }
       }
       const list = Object.keys(sc).map(Number).sort((a, b) => sc[b] - sc[a]);
       if ((mode === 0 || mode === 2) && ctx.switchTarget >= 0 && list.includes(ctx.switchTarget)) {

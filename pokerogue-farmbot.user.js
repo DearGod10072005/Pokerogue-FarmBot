@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.25.1
+// @version      0.25.2
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -130,7 +130,7 @@
 
   // ---------------- estado persistente ----------------
   // v0.24.3 (Leo pediu): versão no painel. Lê do Tampermonkey; se não der, usa a escrita aqui (manter igual ao @version).
-  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.25.1"; })();
+  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.25.2"; })();
   const LS = "farmbot_v1_";
   const load = (k, d) => { try { const v = localStorage.getItem(LS + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
   const save = (k, v) => localStorage.setItem(LS + k, JSON.stringify(v));
@@ -1064,6 +1064,10 @@
       if (!b || b.battleType !== 0 || b.trainer) return null; // só selvagem
       // v0.22.5 (log 15/12, onda 200): tentou capturar o E-Max Eternatus e perdeu 2 Pokémon enfraquecendo. Chefe final: só luta.
       try { if (SCENE.gameMode?.isBattleClassicFinalBoss?.(b.waveIndex)) return null; } catch {}
+      // v0.25.2 (laboratório: 65 mil bolas recusadas na onda 192): no bioma End (191-199) o jogo não deixa jogar bola em
+      // espécie nova e o turno não passa. E a essa altura quem entra não alcança mais o nível do time.
+      if (CONFIG.modoDeJogo === "classico" && b.waveIndex > 190) return null;
+      if (ctx.noBallWave === b.waveIndex) return null;
       const enemies = SCENE.getEnemyField().filter(p => p && p.isActive(true));
       if (enemies.length !== 1) return null;                 // não dá pra capturar com 2 inimigos
       const e = enemies[0];
@@ -1309,11 +1313,20 @@
     if (CONFIG.montarTimeBalanceado) {
       const luck = p => { try { return CONFIG.pesoSorte * (p.getLuck ? p.getLuck() : 0); } catch { return 0; } };
       const sc = team => teamScore(team) * (1 + team.reduce((a, p) => a + luck(p), 0) / 6);
-      const base = sc(party);
-      let bestI = -1, bestV = base * 1.05;                      // só troca se o time melhorar 5%+
+      // v0.25.2 (laboratório: 1.103 recusas em 12 runs, e as derrotas na 190 tinham Sunflora, Hypno e Ambipom no time): o
+      // selvagem vem uns 20% abaixo no nível e alcança o time em ~10 ondas. Compara no mesmo nível, com um desconto pelo
+      // atraso; perto das lutas fixas não dá tempo de alcançar, então o atraso conta inteiro.
+      const wv = SCENE.currentBattle?.waveIndex || 0;
+      const lv = Math.max(1, Math.round(party.reduce((a, p) => a + (p.level || 1), 0) / party.length));
+      const left = Math.min(...[...KEY_WAVES].filter(k => k > wv && k >= 95), 200) - wv;
+      const lag = Math.max(0, 1 - (c.level || lv) / lv) * (left <= 5 || wv >= 172 ? 1 : left <= 12 ? 0.6 : 0.35) / party.length;
+      const old = CONFIG.focoEmVencer && wv >= CONFIG.timeEnxutoAteOnda ? lv : 0;
+      const scN = team => teamScore(team, old) * (1 + team.reduce((a, p) => a + luck(p), 0) / 6) * (old && team.includes(c) ? 1 - lag : 1);
+      const base = old ? scN(party) : sc(party);
+      let bestI = -1, bestV = base * (old ? 1.03 : 1.05);        // só troca se o time melhorar
       party.forEach((p, i) => {
         if (!CONFIG.focoEmVencer && (isTarget(p) || isTarget({ name: p.species?.name }))) return;
-        const v = sc(party.map((q, j) => (j === i ? c : q)));
+        const v = (old ? scN : sc)(party.map((q, j) => (j === i ? c : q)));
         if (v > bestV) { bestV = v; bestI = i; }
       });
       return bestI;
@@ -1711,8 +1724,8 @@
   }
   function searchMaxTries(wv) {
     let fb = false; try { fb = !!SCENE.gameMode?.isBattleClassicFinalBoss?.(wv); } catch {}
-    if (fb) return CONFIG.tentativasChefeFinal || 0;
-    return wv >= 100 ? CONFIG.tentativasPorOnda : Math.min(CONFIG.tentativasPorOnda, wv >= 40 ? 25 : 8);
+    if (fb) return Math.round((CONFIG.tentativasChefeFinal || 0) * 2.5);
+    return wv >= 100 ? Math.round(CONFIG.tentativasPorOnda * 2.5) : Math.min(CONFIG.tentativasPorOnda, wv >= 40 ? 25 : 8);
   }
   // Guarda a busca fora da memória (só os campos simples das jogadas), pra continuar depois de recarregar a página
   function searchSave() {
@@ -1747,13 +1760,15 @@
     // 1 desmaiado que dá pra pagar o Revive não justifica refazer; 2 ou mais, só se sobrar bastante dinheiro
     const rc = Math.max(1, shopReviveCost()), money = SCENE.money || 0, canPay = money >= rc * 6 ? 2 : money >= rc * 1.3 ? 1 : 0;
     const q = winQuality(), sc = 2 + q, max = winTries(wave);
-    if (lost <= canPay && !R.wins) return false;
+    // da onda 140 em diante, sair vivo mas com pouca vida e sem dinheiro pra curar também conta como vitória cara
+    const worn = wave >= 140 && ws && q < 0.72 && ws.hp - party.reduce((a, p) => a + p.hp, 0) / Math.max(1, party.reduce((a, p) => a + p.getMaxHp(), 0)) > 0.2 && money < rc * 3;
+    if (lost <= canPay && !worn && !R.wins) return false;
     const best = R.pool.length ? R.pool[0].sc : 0;
-    if (lost > canPay && R.wins < max) {
+    if ((lost > canPay || worn) && R.wins < max) {
       R.wins++;
       const n = R.wins;
       searchNext(sc); searchSave();
-      log(`Venci a onda ${wave}, mas perdi ${lost} Pokémon (${down} desmaiados, ₽${SCENE.money || 0}). Refazendo a luta pra vencer melhor (${n}/${max}). Time com ${Math.round(q * 100)}%, melhor até agora ${Math.round((R.pool[0].sc - 2) * 100)}%.`);
+      log(`Venci a onda ${wave}, mas saiu caro: perdi ${lost} Pokémon (${down} desmaiados, ₽${SCENE.money || 0}). Refazendo a luta pra vencer melhor (${n}/${max}). Time com ${Math.round(q * 100)}%, melhor até agora ${Math.round((R.pool[0].sc - 2) * 100)}%.`);
       return true;
     }
     if (best > sc + 0.03) { searchFinal(); searchSave(); log(`Onda ${wave}: repetindo a melhor vitória que achei (time com ${Math.round((best - 2) * 100)}%).`); return true; }
@@ -1768,6 +1783,12 @@
     if (R.acts.length) R.pool.push({ sc, acts: R.acts });
     if (sc > R.best + 0.01) { R.best = sc; R.bestN = R.n; }
     R.pool.sort((a, b) => b.sc - a.sc); R.pool = R.pool.slice(0, 5);
+    // v0.25.2: 30 tentativas sem melhorar = a busca empacou nessa linha de jogo. Recomeça do zero, sem as tentativas
+    // antigas (no laboratório, recomeçar venceu 3 de 8 lutas que já tinham sido perdidas em 60 tentativas)
+    if (!won && R.pool.length && R.pool[0].sc < 2 && R.n - Math.max(R.bestN, R.from || 0) >= 30) {
+      R.rs = (R.rs || 0) + 1; R.from = R.n + 1; R.bestN = R.n + 1; R.best = 0; R.pool = []; R.tried = {};
+      log(`Onda ${R.w}: 30 tentativas sem melhorar; recomeçando a busca por outro caminho.`);
+    }
     R.n++; R.div = false; R.acts = []; R.last = null; R.cut = -1; R.base = null;
     if (R.pool.length) {
       const P = R.pool[0].sc >= 2 ? R.pool.filter(x => x.sc >= 2) : R.pool;   // já venceu: parte só das vitórias
@@ -3277,8 +3298,13 @@
     const pkey = `${SCENE.currentBattle?.waveIndex || 0}:${SCENE.currentBattle?.turn || 0}:${h.partyUiMode}`;
     if (ctx.partyKey !== pkey || (ctx.sameModeActs === 0 && ctx.prevMode !== "SUMMARY")) { ctx.partyKey = pkey; ctx.partyTried = new Set(); }
     if (h.optionsMode) { await press("CANCEL"); await sleep(250); }  // fecha menu aberto de tentativa anterior
-    const cands = [...new Set(partyCandidates())].filter(i => !ctx.partyTried.has(i));
+    let cands = [...new Set(partyCandidates())].filter(i => !ctx.partyTried.has(i));
+    // v0.25.2 (laboratório: 17 mil voltas na recompensa do evento da onda 177): em alguns eventos, voltar reabre a mesma
+    // escolha pra sempre. Na 3ª vez aceita qualquer um que o jogo deixar.
+    const nk = `${SCENE.currentBattle?.waveIndex || 0}:${h.partyUiMode}:${ctx.lastRewardId || ""}`;
+    if (!cands.length && ctx.noneKey === nk && ctx.noneN >= 2) cands = SCENE.getPlayerParty().map((p, i) => i).filter(i => !ctx.partyTried.has(i));
     if (!cands.length) {
+      ctx.noneN = ctx.noneKey === nk ? ctx.noneN + 1 : 1; ctx.noneKey = nk;
       log("Nenhum Pokémon serve aqui; voltando.");
       // log 14/12 (onda 105, Bug-Type Superfan): a opção do evento abria a escolha de Pokémon, ninguém servia,
       // o bot voltava e escolhia a mesma opção de novo por 2h20. Agora a opção que falhou fica bloqueada na onda.
@@ -3450,7 +3476,7 @@
             const maxTry = searchMaxTries(wv);
             const R = srch();
             const won = R.pool.length && R.pool[0].sc >= 2;          // já venceu esta onda antes: não desiste, no fim repete a vitória
-            const stale = !won && R.n - R.bestN >= (wv >= 100 ? 25 : 12) && R.best < 0.5;       // 12 tentativas sem avançar e longe de vencer
+            const stale = !won && R.n - R.bestN >= (wv >= 100 ? 25 : 12) && R.best < 0.5 && (wv < 100 || (R.rs || 0) >= 2);   // muito tempo sem avançar e longe de vencer
             if (won && !R.final && ++R.wins > winTries(wv)) {
               searchFinal(); searchSave();
               log(`Onda ${wv}: perdi refazendo a luta; repetindo a melhor vitória que achei.`);
@@ -3511,6 +3537,10 @@
         await press("UP"); await press("RIGHT"); await press("LEFT"); // garante cursor em "Lutar"
         if (plan && !ctx.announced) { ctx.announced = true; log(ctx.catchFill ? `${plan.name} é forte e tem vaga no time: vou tentar capturar.` : `Pokémon novo: ${plan.name}! Vou tentar capturar.`); }
         if (plan && plan.type === "ball") {
+          // proteção geral: a mesma quantidade de bolas 3 vezes seguidas = o jogo está recusando a bola; para e luta
+          const nb = SCENE.pokeballCounts?.[plan.ball], key = `${SCENE.currentBattle?.waveIndex}:${plan.ball}:${nb}`;
+          ctx.ballSame = ctx.ballKey === key ? (ctx.ballSame || 0) + 1 : 1; ctx.ballKey = key;
+          if (ctx.ballSame > 3) { ctx.noBallWave = SCENE.currentBattle?.waveIndex; log("O jogo não aceita bola aqui; desisto da captura e luto."); return; }
           ctx.wantBall = plan.ball;
           ctx.ballsThisWave++;
           log(`Jogando bola em ${plan.name} (chance ~${Math.round(plan.p * 100)}%).`);

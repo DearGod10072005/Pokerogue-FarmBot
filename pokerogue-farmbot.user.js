@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.26.0
+// @version      0.26.1
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -64,7 +64,7 @@
     maxResetsTarde: 20,         // v0.25.6 (Leo, 27/12): o mesmo teto depois da onda ondaResetsTarde, onde perder joga fora uma run longa
     ondaResetsTarde: 110,
     planoDeTime: true,          // v0.26: em luta 1x1 contra treinador ou chefe, simula a luta inteira (time contra time) antes de trocar ou escolher quem entra
-    refazerVitoriaCara: 8,      // v0.25: venceu perdendo 2+ Pokémon sem dinheiro pra reviver: refaz a luta até N vezes (0 desliga; metade antes da onda 100, o dobro da 160 em diante)
+    refazerVitoriaCara: 2,      // v0.26.1: era 8; com 2 a taxa ficou parecida no laboratório (9 de 24 x 10 de 24) com 40% menos recomeços. v0.25: venceu perdendo 2+ Pokémon sem dinheiro pra reviver: refaz a luta até N vezes (0 desliga; metade antes da onda 100, o dobro da 160 em diante)
     tentativasChefeFinal: 60,   // v0.24.9: na onda 200 desistir joga a run inteira fora; tenta mais vezes
 
     // Aprender golpes novos? true = troca o golpe mais fraco do líder pelo novo.
@@ -135,7 +135,7 @@
 
   // ---------------- estado persistente ----------------
   // v0.24.3 (Leo pediu): versão no painel. Lê do Tampermonkey; se não der, usa a escrita aqui (manter igual ao @version).
-  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.26.0"; })();
+  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.26.1"; })();
   const LS = "farmbot_v1_";
   const load = (k, d) => { try { const v = localStorage.getItem(LS + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
   const save = (k, v) => localStorage.setItem(LS + k, JSON.stringify(v));

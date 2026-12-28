@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PokéRogue Farm Bot (doces + vouchers)
 // @namespace    leo.pokerogue.farmbot
-// @version      0.26.1
+// @version      0.26.2
 // @description  Joga runs sozinho no PokéRogue para farmar doces de um Pokémon (padrão: Fennekin) e vouchers. Painel no canto da tela, tecla F8 liga/desliga.
 // @match        https://pokerogue.net/*
 // @match        https://www.pokerogue.net/*
@@ -135,7 +135,7 @@
 
   // ---------------- estado persistente ----------------
   // v0.24.3 (Leo pediu): versão no painel. Lê do Tampermonkey; se não der, usa a escrita aqui (manter igual ao @version).
-  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.26.1"; })();
+  const BOT_VERSION = (() => { try { if (typeof GM_info !== "undefined" && GM_info.script?.version) return GM_info.script.version; } catch {} return "0.26.2"; })();
   const LS = "farmbot_v1_";
   const load = (k, d) => { try { const v = localStorage.getItem(LS + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
   const save = (k, v) => localStorage.setItem(LS + k, JSON.stringify(v));
@@ -386,6 +386,21 @@
     activeTickAt: Date.now(),
   };
 
+  // v0.26.2 (Leo, 28/12): placar do painel. S.placar = { last: { win, w }, seq: vitórias seguidas até a última run }
+  function countRun(win, w) {
+    S.placar = { last: { win, w }, seq: win ? (S.placar?.seq || 0) + 1 : 0 };
+  }
+  // Primeira vez com o placar: recupera as runs que ainda estão no log guardado
+  function placarFromLog() {
+    if (S.placar || !S.runs) return;
+    for (const l of logLines) {
+      const m = l.match(/\s(VITÓRIA! Run ganha|Run terminou) na onda (\d+)/);
+      if (m) countRun(m[1] !== "Run terminou", +m[2]);
+      else if (/\sContadores zerados\.$/.test(l)) S.placar = null;
+    }
+    if (S.placar) persist();
+  }
+
   function onModeChange(from, to) {
     ctx.prevMode = from;
     ctx.modeSince = Date.now();
@@ -400,12 +415,12 @@
       const parts = String(ctx.lastTeam || "").split(", ").filter(Boolean);
       const alive = parts.length && parts.some(x => !/ 0\/\d+$/.test(x));
       if (ctx.inRun && alive && ctx.lastWave >= 200) {
-        S.runs++; S.wins = (S.wins || 0) + 1; S.retry = null; S.lastFaint = null; S.lastFaint2 = null; persist();
+        S.runs++; S.wins = (S.wins || 0) + 1; countRun(true, ctx.lastWave); S.retry = null; S.lastFaint = null; S.lastFaint2 = null; persist();
         log(`VITÓRIA! Run ganha na onda ${ctx.lastWave}. Vitórias: ${S.wins} de ${S.runs} runs. Time: ${ctx.lastTeam}`);
       }
       else if (ctx.inRun && alive) log(`Voltou pro título na onda ${ctx.lastWave} com o time de pé; não conto como derrota.`);
       else if (ctx.inRun) {
-        S.runs++; S.retry = null; S.lastFaint = null; S.lastFaint2 = null; persist();
+        S.runs++; countRun(false, ctx.lastWave); S.retry = null; S.lastFaint = null; S.lastFaint2 = null; persist();
         log(`Run terminou na onda ${ctx.lastWave}. Runs: ${S.runs}. Último time: ${ctx.lastTeam || "?"} | Último inimigo: ${ctx.lastEnemy || "?"}`);
         try { deathSummary(); } catch (e) { console.warn(e); }
       }
@@ -4090,13 +4105,14 @@
         <div id="fb-log" style="max-height:120px;overflow:auto;font-size:11px;color:#bbb;white-space:pre-wrap"></div>
       </div>`;
     document.body.appendChild(panel);
+    try { placarFromLog(); } catch (e) { console.warn(e); }
     panel.querySelectorAll("button").forEach(b => b.style.cssText = "font:11px monospace;padding:2px 6px;cursor:pointer");
     panel.querySelector("#fb-toggle").onclick = () => { S.running ? stopBot("Pausado por você.") : startBot(); };
     panel.querySelector("#fb-rec").onclick = () => startRecording();
     panel.querySelector("#fb-auto").onclick = () => { save("autoTeam", !autoTeamOn()); log(autoTeamOn() ? "Time automático ligado: o bot monta o time sozinho." : "Time automático desligado: usa o time gravado."); };
     panel.querySelector("#fb-reset").onclick = () => {
       if (!confirm("Zerar contadores do bot?")) return;
-      Object.assign(S, { runs: 0, waves: 0, bestWave: 0, friendship: 0, vouchersPlus: 0, vouchersPremium: 0 });
+      Object.assign(S, { runs: 0, wins: 0, placar: null, waves: 0, bestWave: 0, friendship: 0, vouchersPlus: 0, vouchersPremium: 0 });
       persist(); log("Contadores zerados.");
     };
     panel.querySelector("#fb-dl").onclick = () => {
@@ -4129,6 +4145,12 @@
     ["keydown", "keyup"].forEach(t => panel.addEventListener(t, e => e.stopPropagation()));
   }
   let lastRender = 0;
+  function placarHtml() {
+    const wins = S.wins || 0, p = S.placar;
+    const rate = S.runs ? `${(100 * wins / S.runs).toFixed(1).replace(".", ",").replace(",0", "")}% (${wins} de ${S.runs})` : "-";
+    const last = p ? (p.last.win ? "✅ ganhou" : `❌ perdeu na onda ${p.last.w}`) : "-";
+    return `Win rate: <b>${rate}</b><br>Última run: ${last} | Sequência: <b>${p ? p.seq : 0}</b> 🏆`;
+  }
   function renderPanel() {
     if (!panel || Date.now() - lastRender < 400) return;
     lastRender = Date.now();
@@ -4144,6 +4166,7 @@
       Tela: ${getMode() || "-"} | Onda: ${gi?.wave ?? "-"}<br>
       Acesso ao jogo: ${sceneOK() ? "completo ✔" : "limitado (sem tipos)"} | Time: ${autoTeamOn() ? "automático" : ((load("teamRec", null) || []).length ? "gravado" : "NÃO gravado")}<br>
       Runs: ${S.runs} | Ondas: ${S.waves} | Recorde: ${S.bestWave}<br>
+      ${placarHtml()}<br>
       Doces (estim.): <b>${Math.floor(S.friendship / cap)}</b> (+${S.friendship % cap}/${cap})<br>
       Vouchers (estim.): Plus ${S.vouchersPlus} | Premium ${S.vouchersPremium}<br>
       Hoje: ${(S.activeMsToday / 3600000).toFixed(1)}h de ${CONFIG.maxHorasPorDia}h`;
